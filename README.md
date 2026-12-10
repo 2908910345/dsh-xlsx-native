@@ -43,13 +43,13 @@ No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`) 
 
 ### From GitHub
 
-After this repository is pushed:
-
 ```text
-plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-native"
+plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-xlsx-native"
 ```
 
-or add the Git URL in **Plugins > Add plugin**. The package has no dependencies, so installation only fetches the repository.
+or add the repository URL in **Plugins > Add plugin**. The package has no dependencies, so installation only fetches the repository.
+
+If DSH cannot reach `github.com` directly (typical when GitHub needs a proxy), clone the repository with Git configured for that network, then install the cloned directory with the local-directory steps above.
 
 ### Configuration (optional)
 

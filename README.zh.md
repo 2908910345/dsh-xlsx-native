@@ -43,13 +43,13 @@ plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 
 ### 从 GitHub
 
-仓库推送后可：
-
 ```text
-plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-native"
+plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-xlsx-native"
 ```
 
-或在 **Plugins > Add plugin** 中填写 Git 地址。包没有依赖，安装时只拉取仓库本身。
+或在 **Plugins > Add plugin** 中填写仓库地址。包没有依赖，安装时只拉取仓库本身。
+
+如果 DSH 进程直连 `github.com` 超时（需要代理的网络环境很常见），可先用可用的 Git 网络克隆仓库，再按上面的「本地目录」方式安装克隆下来的目录。
 
 ### 可选配置
 
