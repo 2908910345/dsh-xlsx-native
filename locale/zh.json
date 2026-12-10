@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "XLSX 原生表格",
+    "description": "用原生 OOXML 工具读写 Excel，不再重建整个工作簿。xlsx_inspect 与 xlsx_read 查看工作表、值、公式、样式、合并和布局；xlsx_edit 写入值、公式、样式、合并、行列、冻结、筛选、工作表与定义名称。每次编辑都会自动备份、原子写入并重新打开校验，图表、透视缓存、图片、批注和 VBA 原样保留。xlsx_backup 可列出或恢复备份。公式不会由 DSH 计算：工作簿会标记为打开时全量重算。支持 .xlsx、.xlsm、.xltx、.xltm；拒绝 .xls、.xlsb、.ods 与加密工作簿。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "name": "dsh-xlsx-native",
+  "version": "1.0.0",
+  "description": "Native OOXML read/edit tools for Excel workbooks in DeepSeek Harness: inspect values, formulas and styles, edit in place without rebuilding the file, with backups, atomic writes and verification.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "excel",
+    "xlsx",
+    "xlsm",
+    "spreadsheet",
+    "ooxml",
+    "office"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5",
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT",
+  "author": "dsh-xlsx-native contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2908910345/dsh-xlsx-plugin.git"
+  },
+  "homepage": "https://github.com/2908910345/dsh-xlsx-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/2908910345/dsh-xlsx-plugin/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "XLSX Native",
+    "description": "Read and edit Excel workbooks through native OOXML tools without rebuilding the file. xlsx_inspect and xlsx_read show sheets, values, formulas, styles, merges and layout; xlsx_edit writes values, formulas, styles, merges, row/column layout, freeze panes, filters, worksheets and defined names. Every edit is backed up, written atomically and reopened for verification, while charts, pivot caches, images, comments and VBA stay untouched. Use xlsx_backup to list or restore backups. Formulas are not calculated by DSH: the workbook is marked for full recalculation when opened. Supported formats are .xlsx, .xlsm, .xltx and .xltm; .xls, .xlsb, .ods and encrypted workbooks are refused.",
+    "detail": "docs/DETAIL.md"
+  }
+}

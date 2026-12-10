@@ -1,0 +1,23 @@
+# dsh-xlsx-native — bundle patch
+#
+# One Host plugin row. The plugin registers xlsx_inspect, xlsx_read,
+# xlsx_edit and xlsx_backup on ctx.tools.
+#
+# Optional config (all have safe defaults):
+#   maxFileBytes      refuse workbooks larger than this (default 67108864 = 64 MiB)
+#   backup            create a backup before each successful write (default true)
+#   backupDir         absolute directory for backups; default is
+#                     <system temp>/dsh-xlsx/backups/<workbook-hash>/
+#   keepBackups       newest backups kept per workbook (default 20)
+#   backupMaxAgeDays  delete backups older than this (default 14)
+#
+# Example:
+#   - insert:
+#       - id: xlsx-native
+#         name: dsh-xlsx-native
+#         config:
+#           backup: true
+#           keepBackups: 30
+- insert:
+    - id: xlsx-native
+      name: dsh-xlsx-native
