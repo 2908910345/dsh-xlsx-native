@@ -46,7 +46,7 @@ plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 仓库推送后可：
 
 ```text
-plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-plugin"
+plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-native"
 ```
 
 或在 **Plugins > Add plugin** 中填写 Git 地址。包没有依赖，安装时只拉取仓库本身。
@@ -208,6 +208,8 @@ node test/edit.test.mjs
 node test/file-edit.test.mjs
 node test/structure.test.mjs
 node test/macro.test.mjs
+node test/xlsxwriter.test.mjs
+node test/shared-formula.test.mjs
 
 # 独立用 openpyxl 校验编辑后的文件
 & "$PYTHON" test/validate_edited.py

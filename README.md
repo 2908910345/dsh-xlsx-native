@@ -46,7 +46,7 @@ No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`) 
 After this repository is pushed:
 
 ```text
-plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-plugin"
+plugin_manager install_bundle target: "github:2908910345/dsh-xlsx-native"
 ```
 
 or add the Git URL in **Plugins > Add plugin**. The package has no dependencies, so installation only fetches the repository.
@@ -216,6 +216,8 @@ node test/edit.test.mjs
 node test/file-edit.test.mjs
 node test/structure.test.mjs
 node test/macro.test.mjs
+node test/xlsxwriter.test.mjs
+node test/shared-formula.test.mjs
 
 # independent openpyxl check of the edited workbook
 & "$PYTHON" test/validate_edited.py

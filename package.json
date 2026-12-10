@@ -45,11 +45,11 @@
   "author": "dsh-xlsx-native contributors",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/2908910345/dsh-xlsx-plugin.git"
+    "url": "git+https://github.com/2908910345/dsh-xlsx-native.git"
   },
-  "homepage": "https://github.com/2908910345/dsh-xlsx-plugin#readme",
+  "homepage": "https://github.com/2908910345/dsh-xlsx-native#readme",
   "bugs": {
-    "url": "https://github.com/2908910345/dsh-xlsx-plugin/issues"
+    "url": "https://github.com/2908910345/dsh-xlsx-native/issues"
   },
   "publishConfig": {
     "access": "public"
