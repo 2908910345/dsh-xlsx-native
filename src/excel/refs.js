@@ -207,10 +207,77 @@ export function parseLineSelection(selection, kind) {
 }
 
 /**
- * Quote a worksheet name for use in formulas when needed.
+ * Quote a worksheet name for use in formulas when needed. A name that would
+ * parse as a cell reference ("A1") must be quoted as well.
  * @param {string} name
  */
 export function quoteSheetName(name) {
-  if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)) return name
-  return `'${name.replaceAll("'", "''")}'`
+  const text = String(name ?? '')
+  if (/^[A-Za-z_][A-Za-z0-9_.]*$/u.test(text) && !/^[A-Za-z]{1,3}\d+$/u.test(text)) return text
+  return `'${text.replaceAll("'", "''")}'`
+}
+
+/**
+ * Rewrite every worksheet reference `Old!` / `'Old Name'!` inside a formula or
+ * range expression so it points at the renamed sheet. Text inside double-quoted
+ * string literals is left alone, and a prefix of a longer sheet name is not
+ * matched. References are case-insensitive, like Excel.
+ * @param {string} text
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {string}
+ */
+export function rewriteSheetReferences(text, oldName, newName) {
+  if (typeof text !== 'string' || text.length === 0) return text
+  const from = String(oldName)
+  const to = String(newName)
+  if (from === '' || from === to) return text
+  // A case-only rename keeps every reference valid; rewriting would be a
+  // no-op for Excel but could mangle already-quoted names.
+  if (from.toLowerCase() === to.toLowerCase()) return text
+  const lowerText = text.toLowerCase()
+  const lowerFrom = from.toLowerCase()
+  const quotedFrom = `'${from.replaceAll("'", "''")}'`
+  const lowerQuotedFrom = quotedFrom.toLowerCase()
+  const replacement = quoteSheetName(to)
+  let output = ''
+  let index = 0
+  let inString = false
+  let changed = false
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"') {
+      inString = !inString
+      output += char
+      index++
+      continue
+    }
+    if (inString) {
+      output += char
+      index++
+      continue
+    }
+    if (lowerText.startsWith(lowerQuotedFrom, index) && text[index + quotedFrom.length] === '!') {
+      output += `${replacement}!`
+      index += quotedFrom.length + 1
+      changed = true
+      continue
+    }
+    if (lowerText.startsWith(lowerFrom, index) && text[index + from.length] === '!') {
+      const previous = index === 0 ? '' : text[index - 1]
+      // `[Book.xlsx]Sales!A1` is an external workbook reference: the sheet name
+      // belongs to that workbook, not to this one.
+      const boundary = index === 0
+        || (previous !== ']' && !/[A-Za-z0-9_.'\\\p{L}\p{N}]/u.test(previous))
+      if (boundary) {
+        output += `${replacement}!`
+        index += from.length + 1
+        changed = true
+        continue
+      }
+    }
+    output += char
+    index++
+  }
+  return changed ? output : text
 }

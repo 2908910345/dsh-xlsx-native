@@ -146,6 +146,36 @@ function fillValue(fill) {
   return foreground === undefined ? `pattern:${type}` : `pattern:${type}:${foreground}`
 }
 
+/** Absolute fill descriptor: what the fill is, not what it changes. */
+function fillFull(fill) {
+  if (fill === undefined) return { type: 'none' }
+  if (child(fill, 'gradientFill') !== undefined) return { type: 'gradient' }
+  const pattern = child(fill, 'patternFill')
+  if (pattern === undefined) return { type: 'none' }
+  const patternType = attr(pattern, 'patternType') ?? 'none'
+  const foreground = readColor(child(pattern, 'fgColor'))
+  const background = readColor(child(pattern, 'bgColor'))
+  return {
+    type: patternType === 'none' ? 'none' : patternType,
+    ...(foreground === undefined ? {} : { fgColor: foreground }),
+    ...(background === undefined ? {} : { bgColor: background }),
+  }
+}
+
+/** Absolute border descriptor: one entry per styled side. */
+function borderFull(border) {
+  const output = {}
+  if (border === undefined) return output
+  for (const side of BORDER_SIDES) {
+    const element = child(border, side)
+    const style = attr(element, 'style')
+    if (style === undefined || style === 'none') continue
+    const color = readColor(child(element, 'color'))
+    output[side] = color === undefined ? style : `${style} ${color}`
+  }
+  return output
+}
+
 function borderValue(border) {
   if (border === undefined) return undefined
   const sides = {}
@@ -300,9 +330,11 @@ export class Styles {
   /**
    * Describe one xf index as a compact style object.
    * @param {number} xfIndex
+   * @param {'compact'|'full'} [detail]
    * @returns {object|undefined}
    */
-  describe(xfIndex) {
+  describe(xfIndex, detail = 'compact') {
+    if (detail === 'full') return this.describeFull(xfIndex)
     const xf = this.cellXfs[xfIndex]
     if (xf === undefined) return undefined
     const output = {}
@@ -320,6 +352,49 @@ export class Styles {
     Object.assign(output, alignmentValue(xf))
     Object.assign(output, protectionValue(xf))
     return Object.keys(output).length === 0 ? undefined : output
+  }
+
+  /**
+   * Absolute description of one xf: every field is reported, including the
+   * defaults a compact description omits. Used by `styleDetail: "full"`.
+   * @param {number} xfIndex
+   * @returns {object|undefined}
+   */
+  describeFull(xfIndex) {
+    const xf = this.cellXfs[xfIndex]
+    if (xf === undefined) return undefined
+    const numFmtId = Number(attr(xf, 'numFmtId') ?? 0)
+    const code = this.numFmts.get(numFmtId)?.code ?? BUILTIN_NUMBER_FORMATS.get(numFmtId) ?? 'General'
+    const font = this.fonts[Number(attr(xf, 'fontId') ?? 0)] ?? this.fonts[0]
+    const values = fontValues(font)
+    const scheme = attr(child(font, 'scheme'), 'val')
+    const vertAlign = attr(child(font, 'vertAlign'), 'val')
+    const alignment = child(xf, 'alignment')
+    const protection = child(xf, 'protection')
+    return {
+      numFmt: code,
+      font: {
+        name: values.name ?? 'Calibri',
+        size: values.size,
+        bold: values.bold,
+        italic: values.italic,
+        underline: values.underline ?? false,
+        strike: values.strike,
+        ...(values.color === undefined ? {} : { color: values.color }),
+        ...(scheme === undefined ? {} : { scheme }),
+        ...(vertAlign === undefined ? {} : { vertAlign }),
+      },
+      fill: fillFull(this.fills[Number(attr(xf, 'fillId') ?? 0)]),
+      border: borderFull(this.borders[Number(attr(xf, 'borderId') ?? 0)]),
+      align: attr(alignment, 'horizontal') ?? 'general',
+      valign: attr(alignment, 'vertical') ?? 'bottom',
+      wrap: (attr(alignment, 'wrapText') ?? '') === '1',
+      indent: Number(attr(alignment, 'indent') ?? 0),
+      rotation: Number(attr(alignment, 'textRotation') ?? 0),
+      shrink: (attr(alignment, 'shrinkToFit') ?? '') === '1',
+      locked: protection === undefined ? true : (attr(protection, 'locked') ?? '1') !== '0',
+      hidden: protection !== undefined && (attr(protection, 'hidden') ?? '0') === '1',
+    }
   }
 
   /**

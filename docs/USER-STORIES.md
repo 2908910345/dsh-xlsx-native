@@ -163,6 +163,40 @@
 
 **测试**：`test/shared-formula.test.mjs`。
 
+### US-B7（P0）作为办公用户，我改了一个输入值后打开文件，结果列必须是对的
+
+**场景**：`E3` 是 `=C3*D3`，我把 `C3` 从 10 改成 11。
+
+**验收标准**
+
+- [ ] 只改值也会设置 `fullCalcOnLoad="1"` / `forceFullCalc="1"`，并删除 `calcChain.xml`。
+- [ ] 返回 `warnings` 说明公式结果由 Excel/WPS 打开时重算。
+- [ ] 只改样式（不碰值/公式）不触发重算标记。
+
+**测试**：`test/fixes.test.mjs`。
+
+### US-B8（P0）作为办公用户，我改了工作表名字，公式和图表不能变成 `#REF!`
+
+**验收标准**
+
+- [ ] 改名后，引用旧表名的公式改写为新名称（含引号形式 `'Old Name'!` 与裸名 `Old!`）。
+- [ ] 定义名称、条件格式/数据验证公式、内部超链接、图表系列、透视缓存源、表格公式一并改写。
+- [ ] 仅大小写变化的改名不改写文本。
+- [ ] 返回改写处数与涉及的部件。
+- [ ] 图表标题等文本内容不被误改。
+
+**测试**：`test/fixes.test.mjs`。
+
+### US-B9（P0）作为办公用户，我不想写进"看不见"的单元格
+
+**验收标准**
+
+- [ ] 写入合并区非左上角单元格时报 `MERGED_CELL`，提示锚点地址，文件不变。
+- [ ] 写入锚点正常成功。
+- [ ] 重复设置相同值/冻结/筛选/列宽返回 `unchanged: true` 且文件字节不变。
+
+**测试**：`test/fixes.test.mjs`。
+
 ---
 
 ## 史诗 C：不破坏文件
@@ -177,7 +211,7 @@
 - [ ] `.xlsm` 的 `xl/vbaProject.bin` 字节不变。
 - [ ] 未修改的 ZIP 部件字节级一致（白名单：目标 sheet、styles、workbook、rels、content types、calcChain）。
 - [ ] 文件能被 openpyxl 和 LibreOffice（如可用）打开。
-- [ ] 返回 `featuresPreserved` 对比。
+- [ ] 返回 `featuresBefore` / `featuresAfter` 对比。
 
 **测试**：ZIP 条目比对 + openpyxl 特性断言。
 
@@ -267,22 +301,117 @@
 
 ### US-E2 作为用户，我想让公式算出结果
 
-- 复用 DSH 内置 `office_recalculate`。
-- `xlsx_edit` 返回"公式未计算"警告，并提示可用 `office_recalculate`。
+- 内置 56 个常用函数的求值器（`xlsx_calc`、`xlsx_edit` 的 `calculation`），用于在会话内确认结果。
+- 不支持的函数明确列入 `unsupported`；需要完整重算时仍可加载 `office` 技能使用 `office_recalculate`。
 
 ---
 
-## 验收测试映射
+## 史诗 F：P0 补齐基本盘
+
+### US-F1（P0）作为办公用户，我想从零建一个报表，而不是先找模板
+
+- `xlsx_create`：空簿、多工作表，或字节级复制模板；同一次调用可写表头样式、列宽、冻结、筛选、公式与定义名称。
+- 验收：`test/create.test.mjs`（新建、模板复制、覆盖保护、dryRun），`test/validate_created.py` 用 openpyxl 重新打开并核对冻结/筛选/列宽/公式/定义名称。
+
+### US-F2（P0）作为办公用户，我想插入/删除行列，而公式和图表不坏
+
+- `insertRows` / `deleteRows` / `insertColumns` / `deleteColumns`：公式、合并、筛选、验证、超链接、定义名称、表格范围、图表系列、透视缓存源同步平移或收缩。
+- 验收：`test/shift.test.mjs`（引用平移边界）、`test/structural-ops.test.mjs`、`test/validate_structural.py`。
+
+### US-F3（P0）作为数据用户，我想把新数据追加到表尾
+
+- `append`：扫描真实末行（不看 `dimension`），继承上方样式，扩展表格与自动筛选。
+- 验收：`test/transform.test.mjs`（普通表、ListObject）。
+
+### US-F4（P0）作为数据用户，我想排序、去重、查找替换
+
+- `sort`（多键、表头保护、公式随行平移）、`dedupe`（按列去重并删除行）、`replace`（值/公式、大小写、正则、整格）。
+- 验收：`test/transform.test.mjs`。
+
+### US-F5（P0）作为办公用户，我想改完立刻知道算得对不对
+
+- `xlsx_calc` 与 `xlsx_edit` 的 `calculation`：内置 56 个常用函数求值，返回 `calculated` / `mismatch`；不支持的公式明确列入 `unsupported`。
+- 验收：`test/evaluate.test.mjs`、`test/preview.test.mjs`（含缓存值不一致的检测）。
+
+### US-F6（P0）作为模型，我想写盘前先看结果
+
+- `dryRun` 返回被编辑区域的最终值矩阵；`previewFile: true` 额外写出临时工作簿，可交给 `office_render` 截图。
+- 验收：`test/preview.test.mjs`、`test/fixes.test.mjs`（dryRun 版本语义）。
+
+---
+
+## 史诗 G：P2 体验与生态
+
+### US-G1 作为用户，我想在设置页改插件参数，不用改 YAML
+
+- `Config` 的 8 个字段全部 `.volatile()`：备份开关/目录/保留数/天数、大小上限、审计、视觉模式、语言；改完即时生效。
+- 验收：`index.js` 在宿主 `DSH_INSTALL_DIR` 下构建出 schemastery schema（Electron-as-Node 验证 `Config({})` 返回 8 个字段与默认值）。
+
+### US-G2 作为用户，我想在对话里直接看到表格和改动
+
+- Client 卡片：`xlsx_read` 表格预览、`xlsx_edit` 前后对比高亮、`xlsx_backup` 备份时间线、`xlsx_audit` 时间线、`xlsx_visual` 差异摘要、`xlsx_batch` 逐文件结果。
+- 验收：`client.js` 语法检查 + 注册七个 key；页面内渲染需重启 DSH 后在浏览器确认（见「完成定义」）。
+
+### US-G3 作为办公用户，我想确认改动没有把版式弄乱
+
+- `xlsx_visual`：render / capture / compare；compare 返回 `identical`、`changedPixels`、`changedRatio`、包围盒与区域，并写出差异图；编辑后自动 compare（首次采集基线）。
+- 验收：`test/p2.test.mjs`（capture → 相同 → 改一个像素 → 差异），`test/png.test.mjs`（编解码与 diff）。
+
+### US-G4 作为数据用户，我想一次处理一整个目录的工作簿
+
+- `xlsx_batch`：最多 100 个文件，共享或逐文件操作，逐文件事务与结果；`continueOnError: false` 时后续标记 `skipped`。
+- 验收：`test/tools.test.mjs`、`test/p2.test.mjs`。
+
+### US-G5 作为合规用户，我想知道谁在何时改了哪些单元格
+
+- `audit.jsonl` 记录 actor（session/user）、前后版本、变更单元格样本、备份 id 与恢复调用；`xlsx_audit` 过滤查询；> 8 MB 轮转。
+- 验收：`test/tools.test.mjs`（编辑后审计条目）、`test/p2.test.mjs`（过滤）。
+
+### US-G6 作为模型，我想区分"重试就好"和"参数错了"
+
+- 结构化错误 `{ok:false, error:{code,message,hint,retryable,detail?}}`；`EBUSY/EAGAIN` → `FILE_BUSY` 且 `retryable: true`。
+- 验收：`test/p2.test.mjs`（分类、retryable、zh 文案）。
+
+### US-G7 作为用户，我想插件写入遵守我的沙箱设置
+
+- `read-only` 拒绝、`workspace-write` 越界走审批、`danger-full-access` 放行；审批不可用时失败关闭。
+- 验收：`test/p2.test.mjs`（五种策略分支）。
+
+### US-G8 作为办公用户，我想打开旧的 .xls
+
+- `.xls`/`.ods` 经 `officeKit` 转 `.xlsx` 后读取/计算；编辑另存 `.xlsx`；`xlsx_convert` 显式转换；源文件不变。
+- 验收：`test/p2.test.mjs`（fake officeKit：读取、编辑另存、源文件字节不变）；真实 Office 引擎的端到端验证见「完成定义」。
+
+### US-G9 作为中文用户，我想工具说明和报错是中文
+
+- `locale: zh` 注册中文描述与标题；错误按 code 给中文摘要，英文细节在 `detail`。
+- 验收：`test/tools.test.mjs`（中文描述与错误）。
+
+---
 
 | 用户故事 | 测试文件/用例 |
 |---|---|
-| US-A1/A2/A3/A4 | `test/roundtrip.mjs`：inspect/read rich fixture |
-| US-B1/B2/B3 | `test/roundtrip.mjs`：edit values/styles/layout |
-| US-B4/B5 | `test/roundtrip.mjs`：sheets/defined names |
-| US-C1 | `test/roundtrip.mjs`：zip part diff + feature counts |
-| US-C2 | `test/roundtrip.mjs`：backup/restore |
-| US-C3/C4 | `test/failure.mjs`：version conflict/invalid op/no write |
-| US-D1 | 安装验证 + `cordis_inspect_query` Tool.listTools |
+| US-A1/A2/A3 | `test/inspect.test.mjs`、`test/read.test.mjs`：inspect/read rich fixture |
+| US-A4 | `test/read.test.mjs`、`test/xlsxwriter.test.mjs`：批注/超链接/表格 |
+| US-B1/B2/B3 | `test/edit.test.mjs`、`test/file-edit.test.mjs`、`test/structure.test.mjs` |
+| US-B4/B5 | `test/structure.test.mjs`：工作表与定义名称 |
+| US-B6 | `test/shared-formula.test.mjs` |
+| US-C1 | `test/edit.test.mjs`、`test/macro.test.mjs`：ZIP 部件比对与 VBA 字节保真 |
+| US-C2 | `test/file-edit.test.mjs`：备份路径与恢复前提 |
+| US-G1 | `index.js` 在 Electron-as-Node + `DSH_INSTALL_DIR` 下导出 8 字段 schemastery `Config` |
+| US-G2 | `test/client.test.mjs`：10 个 toolview 注册、每个 payload 渲染、回滚按钮 |
+| US-G3 | `test/p2.test.mjs`、`test/png.test.mjs` |
+| US-G4/G5/G6/G7 | `test/p2.test.mjs`、`test/tools.test.mjs` |
+| US-G8 | `test/p2.test.mjs`（fake officeKit：读取、编辑另存、源文件不变、转换） |
+| US-G9 | `test/tools.test.mjs`（中文描述与错误） |
+| US-C3/C4 | `test/file-edit.test.mjs`、`test/fixes.test.mjs`：版本冲突/失败不落盘/幂等 |
+| 静默缺陷回归 | `test/fixes.test.mjs`：合并写入、取消隐藏、clear+style、改名改写、改值重算、批注计数、styleDetail full、dryRun 版本、空操作、输入保护 |
+| US-F1 | `test/create.test.mjs`、`test/validate_created.py` |
+| US-F2 | `test/shift.test.mjs`、`test/structural-ops.test.mjs`、`test/validate_structural.py` |
+| US-F3/F4 | `test/transform.test.mjs` |
+| US-F5 | `test/evaluate.test.mjs`、`test/preview.test.mjs` |
+| US-F6 | `test/preview.test.mjs` |
+| US-D1 | `test/tools.test.mjs` + 安装验证 + `cordis_inspect_query` Tool.listTools |
 | US-D2 | git 仓库 + 安装说明 |
 
 ---

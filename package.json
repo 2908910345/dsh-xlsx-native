@@ -1,17 +1,19 @@
 {
   "name": "dsh-xlsx-native",
-  "version": "1.0.0",
-  "description": "Native OOXML read/edit tools for Excel workbooks in DeepSeek Harness: inspect values, formulas and styles, edit in place without rebuilding the file, with backups, atomic writes and verification.",
+  "version": "1.2.0",
+  "description": "Native OOXML read/edit tools for Excel workbooks in DeepSeek Harness: inspect values, formulas and styles, edit in place without rebuilding the file, with backups, audit trail, visual verification, structured errors and legacy .xls support.",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",
@@ -28,6 +30,7 @@
     "excel",
     "xlsx",
     "xlsm",
+    "xls",
     "spreadsheet",
     "ooxml",
     "office"
@@ -39,6 +42,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
     }
   },
   "license": "MIT",

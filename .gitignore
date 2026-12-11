@@ -4,3 +4,4 @@ test/fixtures/*.tmp
 *.log
 *.tgz
 .tmp-*
+.dsh-xlsx/

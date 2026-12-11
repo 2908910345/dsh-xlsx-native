@@ -67,7 +67,7 @@ async function prune(directory, keep, maxAgeDays) {
   }
   const records = []
   for (const name of entries) {
-    if (!name.endsWith('.bak.xlsx') && !name.endsWith('.bak.xlsm') && !name.endsWith('.bak.xltx') && !name.endsWith('.bak.xltm')) continue
+    if (!/\.bak\.(xlsx|xlsm|xltx|xltm|xls|ods)$/iu.test(name)) continue
     const full = path.join(directory, name)
     try {
       const stat = await fs.stat(full)
@@ -98,7 +98,7 @@ export async function listBackups(filePath, options = {}) {
   }
   const records = []
   for (const name of entries) {
-    if (!/\.bak\.(xlsx|xlsm|xltx|xltm)$/iu.test(name)) continue
+    if (!/\.bak\.(xlsx|xlsm|xltx|xltm|xls|ods)$/iu.test(name)) continue
     const full = path.join(directory, name)
     let stat
     try { stat = await fs.stat(full) } catch { continue }

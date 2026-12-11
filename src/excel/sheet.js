@@ -232,6 +232,47 @@ export function readMerged(xml, range) {
   return merged
 }
 
+const mergedRangeCache = new WeakMap()
+
+/** Parsed merged ranges of a worksheet root, cached for the transaction. */
+function mergedRangesOf(root) {
+  const cached = mergedRangeCache.get(root)
+  if (cached !== undefined) return cached
+  const ranges = []
+  const mergeCells = firstChild(root, 'mergeCells')
+  if (mergeCells !== undefined) {
+    for (const element of children(mergeCells, 'mergeCell')) {
+      const reference = attr(element, 'ref')
+      if (reference === undefined) continue
+      try {
+        ranges.push(parseRange(reference))
+      } catch { /* ignore a malformed merge */ }
+    }
+  }
+  mergedRangeCache.set(root, ranges)
+  return ranges
+}
+
+/**
+ * The merged range that covers one cell, if any. Used to refuse a write that
+ * Excel would silently discard (a value on a non-anchor merged cell).
+ * @param {any} root worksheet root element
+ */
+export function mergedRangeAt(root, row, column) {
+  for (const range of mergedRangesOf(root)) {
+    if (row >= range.r1 && row <= range.r2 && column >= range.c1 && column <= range.c2) return range
+  }
+  return undefined
+}
+
+/** Compare two attribute maps ignoring insertion order. */
+function sameAttributes(a, b) {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  return aKeys.every(key => a[key] === b[key])
+}
+
 /** Read layout details for a range: freeze, widths, hidden columns, row heights, filter. */
 export function readLayout(xml, range) {
   const layout = {}
@@ -691,6 +732,23 @@ export function setCellStyle(cell, xfIndex) {
 
 const arrayFormulaCache = new WeakMap()
 
+/**
+ * Ranges occupied by array/data-table formulas on a worksheet.
+ * @param {any} root worksheet root element
+ */
+export function arrayFormulaRangesOf(root) {
+  return arrayFormulaRanges(root)
+}
+
+/**
+ * Drop the cached merged/array ranges after the worksheet structure changed.
+ * @param {any} root worksheet root element
+ */
+export function invalidateSheetCaches(root) {
+  mergedRangeCache.delete(root)
+  arrayFormulaCache.delete(root)
+}
+
 /** Ranges occupied by array/data-table formulas on a worksheet. */
 function arrayFormulaRanges(root) {
   const cached = arrayFormulaCache.get(root)
@@ -806,6 +864,7 @@ export function applyMerge(root, range) {
   mergeCells.children.push(el('mergeCell', { ref: reference }))
   mergeCells.selfClosing = false
   setAttr(mergeCells, 'count', String(children(mergeCells, 'mergeCell').length))
+  mergedRangeCache.delete(root)
   return true
 }
 
@@ -820,11 +879,13 @@ export function applyUnmerge(root, range) {
   const remaining = children(mergeCells, 'mergeCell').length
   if (remaining === 0) removeChild(root, mergeCells)
   else setAttr(mergeCells, 'count', String(remaining))
+  mergedRangeCache.delete(root)
   return true
 }
 
-/** Apply width/hidden/style to one or more column ranges. */
+/** Apply width/hidden/style to one or more column ranges. Returns changed columns. */
 export function applyColumns(root, selections, options) {
+  if (options.width === undefined && options.hidden === undefined && options.style === undefined) return 0
   const sheetData = ensureSheetData(root)
   let colsElement = firstChild(root, 'cols')
   if (colsElement === undefined) {
@@ -841,9 +902,11 @@ export function applyColumns(root, selections, options) {
     delete attrs.max
     for (let column = min; column <= max; column++) map.set(column, { ...attrs })
   }
+  let changed = 0
   for (const selection of selections) {
     for (let column = selection.start; column <= selection.end; column++) {
-      const attrs = { ...(map.get(column) ?? {}) }
+      const previous = map.get(column)
+      const attrs = { ...(previous ?? {}) }
       if (options.width !== undefined) {
         const width = Number(options.width)
         if (!Number.isFinite(width) || width < 0 || width > 255) fail('INVALID_COLUMN', 'column width must be between 0 and 255')
@@ -858,9 +921,17 @@ export function applyColumns(root, selections, options) {
         attrs.style = String(options.style)
         attrs.customFormat = '1'
       }
-      // Default visual width for a newly materialized column.
-      if (attrs.width === undefined && attrs.hidden === undefined && attrs.style === undefined) continue
+      if (attrs.width === undefined && attrs.hidden === undefined && attrs.style === undefined) {
+        // Every attribute was cleared: drop the entry so the column returns to
+        // defaults instead of being rebuilt with its stale `hidden` flag.
+        if (previous === undefined) continue
+        map.delete(column)
+        changed++
+        continue
+      }
+      if (previous !== undefined && sameAttributes(previous, attrs)) continue
       map.set(column, attrs)
+      changed++
     }
   }
   const sorted = [...map.entries()].sort((a, b) => a[0] - b[0])
@@ -882,20 +953,24 @@ export function applyColumns(root, selections, options) {
   if (rebuilt.length === 0) removeChild(root, colsElement)
   else colsElement.selfClosing = false
   void sheetData
-  return rebuilt.length
+  return changed
 }
 
-/** Apply height/hidden/style to row ranges. */
+/** Apply height/hidden/style to row ranges. Returns changed rows. */
 export function applyRows(root, selections, options) {
+  if (options.height === undefined && options.hidden === undefined && options.style === undefined) return 0
   const index = new SheetIndex(root)
   let total = 0
   for (const selection of selections) {
     total += selection.end - selection.start + 1
   }
   if (total > 50_000) fail('TOO_MANY_ROWS', `this operation would touch ${total} rows; select at most 50000 rows at once`)
+  let changed = 0
   for (const selection of selections) {
     for (let rowNumber = selection.start; rowNumber <= selection.end; rowNumber++) {
       const row = index.ensureRow(rowNumber)
+      const snapshot = () => [attr(row, 'ht'), attr(row, 'customHeight'), attr(row, 'hidden'), attr(row, 's'), attr(row, 'customFormat')].join('\u0000')
+      const before = snapshot()
       if (options.height !== undefined) {
         const height = Number(options.height)
         if (!Number.isFinite(height) || height < 0 || height > 409) fail('INVALID_ROW', 'row height must be between 0 and 409')
@@ -910,14 +985,38 @@ export function applyRows(root, selections, options) {
         setAttr(row, 's', String(options.style))
         setAttr(row, 'customFormat', '1')
       }
+      if (snapshot() !== before) changed++
     }
   }
-  return total
+  return changed
 }
 
-/** Set or clear the frozen pane. */
+/** Set or clear the frozen pane. Returns whether anything changed. */
 export function applyFreeze(root, cellReference) {
+  const parsed = cellReference === null || cellReference === undefined ? null : parseRange(cellReference)
+  if (parsed !== null && (parsed.r1 !== parsed.r2 || parsed.c1 !== parsed.c2)) {
+    fail('INVALID_RANGE', 'freeze expects one cell reference such as B2')
+  }
+  const rows = parsed === null ? 0 : parsed.r1 - 1
+  const cols = parsed === null ? 0 : parsed.c1 - 1
+  const desired = rows === 0 && cols === 0 ? undefined : {
+    ...(cols > 0 ? { xSplit: String(cols) } : {}),
+    ...(rows > 0 ? { ySplit: String(rows) } : {}),
+    topLeftCell: formatCellRef(parsed.r1, parsed.c1),
+    activePane: rows > 0 && cols > 0 ? 'bottomRight' : rows > 0 ? 'bottomLeft' : 'topRight',
+    state: 'frozen',
+  }
   let sheetViews = firstChild(root, 'sheetViews')
+  const currentView = sheetViews === undefined ? undefined : firstChild(sheetViews, 'sheetView')
+  const currentPane = currentView === undefined ? undefined : firstChild(currentView, 'pane')
+  const currentAttrs = currentPane === undefined
+    ? undefined
+    : Object.fromEntries(currentPane.attrs.map(attribute => [attribute.name, attribute.value]))
+  if (desired === undefined) {
+    if (currentPane === undefined) return false
+  } else if (currentAttrs !== undefined && sameAttributes(currentAttrs, desired)) {
+    return false
+  }
   if (sheetViews === undefined) {
     sheetViews = el('sheetViews', {}, [el('sheetView', { workbookViewId: '0' })])
     insertWorksheetElement(root, sheetViews)
@@ -931,51 +1030,56 @@ export function applyFreeze(root, cellReference) {
   for (const selection of children(sheetView, 'selection')) {
     if (attr(selection, 'pane') !== undefined) removeChild(sheetView, selection)
   }
-  if (cellReference === null || cellReference === undefined) {
-    return false
-  }
-  const parsed = parseRange(cellReference)
-  if (parsed.r1 !== parsed.r2 || parsed.c1 !== parsed.c2) fail('INVALID_RANGE', 'freeze expects one cell reference such as B2')
-  const rows = parsed.r1 - 1
-  const cols = parsed.c1 - 1
-  if (rows === 0 && cols === 0) return false
-  const activePane = rows > 0 && cols > 0 ? 'bottomRight' : rows > 0 ? 'bottomLeft' : 'topRight'
-  const pane = el('pane', {
-    ...(cols > 0 ? { xSplit: String(cols) } : {}),
-    ...(rows > 0 ? { ySplit: String(rows) } : {}),
-    topLeftCell: formatCellRef(parsed.r1, parsed.c1),
-    activePane,
-    state: 'frozen',
-  })
-  sheetView.children.unshift(pane)
+  if (desired === undefined) return true
+  sheetView.children.unshift(el('pane', desired))
   sheetView.selfClosing = false
   return true
 }
 
-/** Set or clear the worksheet auto filter. */
+/** Set or clear the worksheet auto filter. Returns whether anything changed. */
 export function applyAutoFilter(root, range) {
   const existing = firstChild(root, 'autoFilter')
   if (range === null || range === undefined) {
-    if (existing !== undefined) removeChild(root, existing)
-    return false
+    if (existing === undefined) return false
+    removeChild(root, existing)
+    return true
   }
   const parsed = typeof range === 'string' ? parseRange(range) : range
   const reference = formatRange(parsed.r1, parsed.c1, parsed.r2, parsed.c2)
-  if (existing !== undefined) setAttr(existing, 'ref', reference)
-  else insertWorksheetElement(root, el('autoFilter', { ref: reference }))
+  if (existing !== undefined) {
+    if (attr(existing, 'ref') === reference) return false
+    setAttr(existing, 'ref', reference)
+  } else {
+    insertWorksheetElement(root, el('autoFilter', { ref: reference }))
+  }
   return true
 }
 
-/** Apply worksheet-level layout flags. */
+/** Apply worksheet-level layout flags. Returns whether anything changed. */
 export function applyLayout(root, options) {
+  let changed = false
   if (options.defaultRowHeight !== undefined || options.defaultColWidth !== undefined) {
     let format = firstChild(root, 'sheetFormatPr')
     if (format === undefined) {
       format = el('sheetFormatPr')
       insertWorksheetElement(root, format)
     }
-    if (options.defaultRowHeight !== undefined) setAttr(format, 'defaultRowHeight', String(options.defaultRowHeight))
-    if (options.defaultColWidth !== undefined) setAttr(format, 'defaultColWidth', String(options.defaultColWidth))
+    if (options.defaultRowHeight !== undefined) {
+      const value = Number(options.defaultRowHeight)
+      if (!Number.isFinite(value) || value < 0 || value > 409) fail('INVALID_LAYOUT', 'defaultRowHeight must be a finite number between 0 and 409')
+      if (attr(format, 'defaultRowHeight') !== String(value)) {
+        setAttr(format, 'defaultRowHeight', String(value))
+        changed = true
+      }
+    }
+    if (options.defaultColWidth !== undefined) {
+      const value = Number(options.defaultColWidth)
+      if (!Number.isFinite(value) || value < 0 || value > 255) fail('INVALID_LAYOUT', 'defaultColWidth must be a finite number between 0 and 255')
+      if (attr(format, 'defaultColWidth') !== String(value)) {
+        setAttr(format, 'defaultColWidth', String(value))
+        changed = true
+      }
+    }
   }
   if (options.showGridLines !== undefined) {
     let sheetViews = firstChild(root, 'sheetViews')
@@ -991,8 +1095,15 @@ export function applyLayout(root, options) {
         sheetView = el('sheetView', { workbookViewId: '0' })
         sheetViews.children.push(sheetView)
       }
-      if (options.showGridLines) removeAttr(sheetView, 'showGridLines')
-      else setAttr(sheetView, 'showGridLines', '0')
+      if (options.showGridLines) {
+        if (attr(sheetView, 'showGridLines') !== undefined) {
+          removeAttr(sheetView, 'showGridLines')
+          changed = true
+        }
+      } else if (attr(sheetView, 'showGridLines') !== '0') {
+        setAttr(sheetView, 'showGridLines', '0')
+        changed = true
+      }
     }
   }
   if (options.tabColor !== undefined) {
@@ -1000,23 +1111,34 @@ export function applyLayout(root, options) {
     if (options.tabColor === null) {
       if (sheetPr !== undefined) {
         const tab = firstChild(sheetPr, 'tabColor')
-        if (tab !== undefined) removeChild(sheetPr, tab)
+        if (tab !== undefined) {
+          removeChild(sheetPr, tab)
+          changed = true
+        }
       }
     } else {
-      if (sheetPr === undefined) {
-        sheetPr = el('sheetPr')
-        insertWorksheetElement(root, sheetPr)
-      }
-      let tab = firstChild(sheetPr, 'tabColor')
-      if (tab === undefined) {
-        tab = el('tabColor')
-        sheetPr.children.unshift(tab)
-      }
-      tab.attrs = []
       const color = colorAttributes(options.tabColor)
-      for (const [name, value] of Object.entries(color)) setAttr(tab, name, value)
+      const currentTab = sheetPr === undefined ? undefined : firstChild(sheetPr, 'tabColor')
+      const currentAttrs = currentTab === undefined
+        ? undefined
+        : Object.fromEntries(currentTab.attrs.map(attribute => [attribute.name, attribute.value]))
+      if (currentAttrs === undefined || !sameAttributes(currentAttrs, color)) {
+        if (sheetPr === undefined) {
+          sheetPr = el('sheetPr')
+          insertWorksheetElement(root, sheetPr)
+        }
+        let tab = firstChild(sheetPr, 'tabColor')
+        if (tab === undefined) {
+          tab = el('tabColor')
+          sheetPr.children.unshift(tab)
+        }
+        tab.attrs = []
+        for (const [name, value] of Object.entries(color)) setAttr(tab, name, value)
+        changed = true
+      }
     }
   }
+  return changed
 }
 
 /** Recompute and write the used dimension. */

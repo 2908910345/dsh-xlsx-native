@@ -12,9 +12,10 @@ import { posix } from 'node:path'
 import { readZip, writeZip } from './zip.js'
 import { Styles } from './styles.js'
 import { XlsxError, fail } from './errors.js'
+import { rewriteSheetReferences } from './refs.js'
 import {
   attr, child, children, cloneNode, el, ensureChild, getText, localName,
-  parseXml, removeChild, serializeXml, setAttr, text,
+  parseXml, removeAttr, removeChild, serializeXml, setAttr, text,
 } from './xml.js'
 
 export const NS_MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -543,6 +544,8 @@ export class Workbook {
       attr(element, 'name') === target
       && String(attr(element, 'localSheetId') ?? '') === String(localSheetId ?? ''))
     if (existing !== undefined) {
+      const unchanged = attr(existing, 'name') === target && getText(existing) === refers
+      if (unchanged) return 'unchanged'
       setAttr(existing, 'name', target)
       existing.children = [text(refers)]
       existing.selfClosing = false
@@ -619,7 +622,9 @@ export class Workbook {
    */
   addSheet(name, index = this.sheets.length, options = {}) {
     const sheetName = this.validateSheetName(name)
+    if (!Number.isInteger(index)) fail('INVALID_OPERATION', `sheet index must be an integer, got ${JSON.stringify(index)}`)
     const position = Math.max(0, Math.min(index, this.sheets.length))
+    const orderBefore = this.sheets.map(item => item.partName)
     const partName = this.nextWorksheetPartName()
     const sheetId = this.nextSheetId()
     const relationId = this.nextRelationshipId(this.workbookPath)
@@ -646,6 +651,7 @@ export class Workbook {
     this.sheets.splice(position, 0, record)
     this.reindexSheets()
     this.syncSheets()
+    this.remapLocalSheetIds(orderBefore)
     this.sheetDocCache.delete(partName)
     return record
   }
@@ -682,27 +688,139 @@ export class Workbook {
   renameSheet(sheet, newName) {
     const name = this.validateSheetName(newName, sheet)
     const oldName = sheet.name
+    if (name === oldName) return []
     setAttr(sheet.element, 'name', name)
     sheet.name = name
     this.markXmlDirty(this.workbookPath, this.workbookDoc)
+    const stats = this.rewriteSheetNameReferences(oldName, name)
     const warnings = []
-    for (const definedName of this.getDefinedNames()) {
-      if (definedName.text.includes(`'${oldName.replaceAll("'", "''")}'`) || definedName.text.includes(`${oldName}!`)) {
-        warnings.push(`defined name "${definedName.name}" still references the old sheet name "${oldName}"; update it manually if needed`)
+    if (stats.references > 0) {
+      warnings.push(`rewrote ${stats.references} reference(s) to "${oldName}" in ${stats.parts.length} part(s) after the rename`)
+      const chartParts = stats.parts.filter(part => part.startsWith('xl/charts/'))
+      if (chartParts.length > 0) {
+        warnings.push(`chart series were repointed at "${name}"; refresh them in Excel/WPS if the charts were not already up to date`)
       }
     }
     return warnings
   }
 
+  /**
+   * Rewrite `Old!` / `'Old Name'!` references after a rename: worksheet
+   * formulas, conditional-formatting and validation formulas, internal
+   * hyperlinks, defined names, chart series, pivot-cache sources and table
+   * formulas. Rewriting a package part makes save() re-serialize it; every
+   * part the rename does not touch keeps its original bytes.
+   * @param {string} oldName
+   * @param {string} newName
+   * @returns {{references: number, parts: string[]}}
+   */
+  rewriteSheetNameReferences(oldName, newName) {
+    let references = 0
+    const parts = []
+    const visit = (partName, doc) => {
+      let count = 0
+      const rewriteElement = (element) => {
+        const tag = localName(element.name)
+        if (tag === 'f' || tag === 'formula' || tag === 'calculatedColumnFormula'
+          || tag === 'totalsRowFormula' || tag === 'definedName') {
+          const current = getText(element)
+          const next = rewriteSheetReferences(current, oldName, newName)
+          if (next !== current) {
+            element.children = [text(next)]
+            element.selfClosing = false
+            count++
+          }
+          return
+        }
+        for (const attributeName of ['formula1', 'formula2', 'location']) {
+          const value = attr(element, attributeName)
+          if (value === undefined) continue
+          const next = rewriteSheetReferences(value, oldName, newName)
+          if (next !== value) {
+            setAttr(element, attributeName, next)
+            count++
+          }
+        }
+        if (tag === 'worksheetSource' && attr(element, 'sheet') !== undefined
+          && attr(element, 'sheet').toLowerCase() === oldName.toLowerCase()) {
+          setAttr(element, 'sheet', newName)
+          count++
+        }
+      }
+      const walk = node => {
+        if (node === undefined || !Array.isArray(node.children)) return
+        for (const item of node.children) {
+          if (item.type !== 'element') continue
+          rewriteElement(item)
+          walk(item)
+        }
+      }
+      walk(doc)
+      if (count > 0) {
+        this.markXmlDirty(partName, doc)
+        references += count
+        parts.push(partName)
+      }
+    }
+    // Reuse the cached worksheet documents so an earlier cell edit in the same
+    // transaction is not discarded.
+    for (const item of this.sheets) {
+      if (item.kind !== 'worksheet' || !this.hasPart(item.partName)) continue
+      visit(item.partName, this.getSheetDoc(item))
+    }
+    for (const partName of this.entries.keys()) {
+      if (!/^xl\/(?:charts|pivotCache|tables)\/[^/]+\.xml$/u.test(partName)) continue
+      // A part already rewritten earlier in this transaction must be revisited
+      // through its pending document, not re-parsed from the original bytes.
+      const pending = this.xmlDirty.get(partName)
+      if (pending !== undefined) {
+        visit(partName, pending)
+        continue
+      }
+      let doc
+      try {
+        doc = this.parsePart(partName)
+      } catch {
+        continue
+      }
+      visit(partName, doc)
+    }
+    visit(this.workbookPath, this.workbookDoc)
+    return { references, parts: [...new Set(parts)] }
+  }
+
+  /** Keep sheet-local defined names pointing at the right sheet after a shift. */
+  remapLocalSheetIds(orderBefore) {
+    const namesRoot = child(this.workbookRoot, 'definedNames')
+    if (namesRoot === undefined) return
+    let changed = false
+    for (const element of children(namesRoot, 'definedName')) {
+      const local = attr(element, 'localSheetId')
+      if (local === undefined) continue
+      const partName = orderBefore[Number(local)]
+      if (partName === undefined) continue
+      const next = this.sheets.findIndex(item => item.partName === partName)
+      if (next === -1) continue
+      if (String(next) !== local) {
+        setAttr(element, 'localSheetId', String(next))
+        changed = true
+      }
+    }
+    if (changed) this.markXmlDirty(this.workbookPath, this.workbookDoc)
+  }
+
   moveSheet(sheet, targetIndex) {
     const from = sheet.index
     const to = Math.max(0, Math.min(targetIndex, this.sheets.length - 1))
-    if (from === to) return
+    if (from === to) return false
+    const orderBefore = this.sheets.map(item => item.partName)
     const [record] = this.sheets.splice(from, 1)
     this.sheets.splice(to, 0, record)
     this.reindexSheets()
     this.syncSheets()
+    this.remapLocalSheetIds(orderBefore)
     this.markXmlDirty(this.workbookPath, this.workbookDoc)
+    return true
   }
 
   /** Rebuild <sheets> from the current sheet order (drops stray whitespace). */
@@ -720,6 +838,10 @@ export class Workbook {
       const element = child(root, tag)
       if (element !== undefined) removeChild(root, element)
     }
+    // A duplicated sheet must not advertise the same VBA code name, or an
+    // .xlsm copy ends up with two sheets claiming one project module.
+    const sheetPr = child(root, 'sheetPr')
+    if (sheetPr !== undefined && attr(sheetPr, 'codeName') !== undefined) removeAttr(sheetPr, 'codeName')
     const xml = serializeXml(doc)
     const created = this.addSheet(name, index, { initialXml: xml })
     this.sheetDocCache.set(created.partName, doc)
@@ -837,7 +959,7 @@ export class Workbook {
       else if (name.startsWith('xl/media/')) images++
       else if (name.startsWith('xl/pivotTables/')) pivotTables++
       else if (name.startsWith('xl/tables/')) tables++
-      else if (name.startsWith('xl/comments/')) {
+      else if (name.startsWith('xl/comments')) {
         const text = this.entries.get(name)?.data?.toString('utf8') ?? ''
         comments += (text.match(/<(?:\w+:)?comment\b/gu) ?? []).length
       } else if (name.startsWith('xl/drawings/drawing')) drawings++

@@ -55,7 +55,7 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 
 ### 2.2 非目标（Non-goals，v1 明确不做）
 
-- 不计算公式、不重算缓存值；依赖 Excel/WPS 打开时重算（会设置 `fullCalcOnLoad`）。
+- 不追求完整公式引擎：内置 56 个常用函数的求值器只用于"改完先自检"（`xlsx_calc` / `calculation`），最终结果以 Excel/WPS 打开时重算为准。
 - 不支持旧版二进制 `.xls`、二进制工作簿 `.xlsb`、OpenDocument `.ods`；给出明确错误与转换建议。
 - 不编辑图表、数据透视表、切片器、图片、VBA 宏代码；这些特性只做**保留**与**存在性检查**。
 - 不做 Excel 级 UI（任务窗格、可视化编辑器）；交互仍在对话中完成。
@@ -93,12 +93,20 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 | FR-T2 | `xlsx_read` | 读取指定工作表/区域：二维值矩阵、公式、稀疏样式、合并、行高列宽、冻结、筛选、验证、批注、超链接、表格 | 是 |
 | FR-T3 | `xlsx_edit` | 一次调用批量执行编辑操作；默认备份 + 原子写入 + 重开校验 + 差异摘要 | 否 |
 | FR-T4 | `xlsx_backup` | 列出某工作簿的备份、恢复指定备份 | 否（恢复） |
+| FR-T5 | `xlsx_create` | 新建工作簿 / 复制模板 / 一次建多表并写入初始内容 | 否 |
+| FR-T6 | `xlsx_calc` | 内置引擎求值并与缓存值比对，返回 calculated / mismatch / unsupported | 是 |
+| FR-T7 | `xlsx_batch` | 多文件批量编辑；逐文件事务、逐文件结果、`continueOnError`、`dryRun` | 否 |
+| FR-T8 | `xlsx_visual` | 通过 Host `officeKit` 渲染 PNG 并与基线逐像素比较（render / capture / compare） | 否（capture 写基线） |
+| FR-T9 | `xlsx_audit` | 读取工作区审计日志，按路径/会话/工具/时间过滤，返回恢复入口 | 是 |
+| FR-T10 | `xlsx_convert` | 通过 Host `officeKit` 把 `.xls`/`.ods` 转成 `.xlsx` | 否 |
+| FR-T11 | `/xlsx-rollback` | 斜杠命令形式的备份恢复，供 Client 时间线一键回滚 | 否 |
+| FR-T12 | Client 卡片 | 每个工具一个 `tool.call.toolview`：表格预览、diff 高亮、备份时间线、一键回滚 | — |
 
 ### 4.2 `xlsx_inspect`
 
 参数：
 
-- `path`（必填）：`.xlsx` / `.xlsm` / `.xltx` / `.xltm` 路径，支持相对当前会话工作目录。
+- `path`（必填）：`.xlsx` / `.xlsm` / `.xltx` / `.xltm` 路径（`.xls` / `.ods` 经 Host Office 引擎转换后同样可读），支持相对当前会话工作目录。
 - `sheet`（可选）：只详查某个工作表。
 - `include`（可选）：`summary` / `sheets` / `namedRanges` / `features` / `styles` / `warnings`，默认 `summary,sheets,warnings`。
 - `maxStyles`（可选，默认 40）：最多返回多少个样式描述。
@@ -140,6 +148,8 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 - `backup`（可选，默认 `true`）
 - `expectVersion`（可选）：`xlsx_inspect`/`xlsx_read`/`xlsx_edit` 返回的版本令牌；不一致时拒绝写入。
 - `recalc`（可选，默认 `true`）：写入公式后设置工作簿打开时全量重算。
+- `calculate`（可选）：用内置引擎求值被编辑的工作表并返回 `calculation`；写入公式时自动执行。
+- `previewFile`（可选，仅 `dryRun`）：把"假如写入后"的文件写到临时目录并返回 `previewPath`，便于渲染截图。
 
 操作类型：
 
@@ -156,6 +166,12 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 | `layout` | `sheet?`, `defaultRowHeight?`, `defaultColWidth?`, `showGridLines?`, `tabColor?` | 工作表级布局 |
 | `sheet` | `action`, `name?`, `newName?`, `index?`, `copyOf?` | `add` / `rename` / `delete` / `move` / `duplicate` |
 | `defineName` | `name`, `refersTo`, `localSheet?` | 新增或更新定义名称 |
+| `insertRows` / `deleteRows` | `sheet?`, `rows` | 插入/删除行；公式、合并、筛选、验证、超链接、定义名称、表格、图表系列同步平移/收缩 |
+| `insertColumns` / `deleteColumns` | `sheet?`, `columns` | 插入/删除列；列宽/隐藏列、表格列与定义名称一并调整 |
+| `append` | `sheet?`, `values`, `formulas?`, `styles?`, `style?`, `table?` | 在真实末行后追加；`table` 扩展表格范围，自动继承上方样式并扩展筛选 |
+| `sort` | `sheet?`, `range`, `keys`, `hasHeader?` | 多键排序；公式随行平移 |
+| `dedupe` | `sheet?`, `range`, `keys?`, `hasHeader?`, `keep?` | 按列去重并删除重复行 |
+| `replace` | `sheet?`, `range?`, `find`, `replace`, `target?`, `matchCase?`, `regex?`, `wholeCell?` | 值/公式查找替换 |
 
 样式对象（写入）支持紧凑字段：
 
@@ -175,11 +191,15 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 
 返回：
 
-- `ok`、`dryRun`、`path`、`version`（新版本）、`bytes`、`backup`。
+- `ok`、`dryRun`、`path`、`version`（写入后版本；`dryRun` 时为当前版本）、`bytes`、`backup`。
+- `dryRun` 时额外返回 `wouldBeVersion` / `wouldBeBytes`（真正写入会得到的结果）。
+- 无实际变化时返回 `unchanged: true`，且不写文件、不改版本令牌。
 - `changes`：按工作表汇总的修改单元格数、样式创建数、结构操作。
-- `diff`：最多 50 个变化单元格的 `{sheet, ref, before, after}`，超出部分给计数。
-- `warnings`：例如"公式已写入但未计算，打开时重算"、"数据透视表/图表不会自动刷新"。
-- `featuresPreserved`：修改前后关键特性数量对比（图、透视、合并、条件格式、验证、定义名称、批注、宏）。
+- `diff`：最多 50 个变化单元格的 `{sheet, ref, from, to}`，超出部分给计数。
+- `warnings`：例如"公式已写入但未计算，打开时重算"、"数据透视表/图表不会自动刷新"、"改名后改写了 N 处引用"。
+- `featuresBefore` / `featuresAfter`：修改前后关键特性数量对比（图、透视、合并、条件格式、验证、定义名称、批注、宏）。
+- `calculation`：写入公式或 `calculate:true` 时返回 `checked`、`calculated`（前 200 条）、`mismatch`、`unsupported`。
+- `preview`（`dryRun`）：被编辑区域的最终值矩阵；`previewPath` 为可渲染的临时文件。
 
 ### 4.5 `xlsx_backup`
 
@@ -212,22 +232,73 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 11. **写后校验**：重新解包、检查 ZIP 完整性、工作簿/关系/被编辑工作表可解析、抽样单元格值与预期一致；校验失败回滚。
 12. **备份**：默认写入系统临时目录 `dsh-xlsx/backups/<路径哈希>/`，保留最近 20 份/14 天；返回绝对路径。
 13. **并发**：同一文件的编辑在进程内串行化（按 realpath 排队）。
+14. **重算标记**：任何值或公式变化都设置 `calcPr fullCalcOnLoad="1"`、`forceFullCalc="1"` 并删除 `calcChain.xml`，避免"值改了但公式结果还是旧的"。
+15. **改名改写引用**：`sheet rename` 同步改写公式、条件格式/数据验证公式、内部超链接、定义名称、图表系列、透视缓存源与表格公式；只改大小写的改名不改写文本。
+16. **合并保护**：写入合并区非左上角单元格时报 `MERGED_CELL`，提示锚点地址；否则 Excel 只显示锚点，写入等于静默丢失。
+17. **幂等**：没有实际变化的编辑（相同值、相同冻结/筛选/列宽/样式）返回 `unchanged: true`，不重写文件、不改版本令牌、不改 mtime。
+18. **结构化编辑**：插入/删除行列必须同步平移公式（含 `$` 绝对引用）、合并区、筛选、验证/条件格式范围、超链接、定义名称、表格 `ref`/列、图表系列与透视缓存源；数组公式被切开、表格失去数据行等情况给出拒绝或分级警告。
+19. **追加**：`append` 不看 `<dimension>`，而是扫描真实有内容的行；属于表格时扩展表格范围与列宽，并扩展覆盖到末行的自动筛选。
+20. **排序/去重**：排序移动整行单元格并平移公式相对引用；去重按真实行删除，下方行上移；合并区与数组公式不允许被排序切开。
+21. **查找替换**：默认同时处理值与公式；公式命中后清除旧缓存并触发重算；支持大小写、正则、整格匹配。
+22. **计算自检**：写入公式后自动用内置引擎求值并返回 `calculation`；`xlsx_calc` 可在不写文件的情况下核对计算值与缓存值。
+23. **dryRun 预览**：只读的"假如写入"结果，包含被编辑区域的值矩阵；可选 `previewFile` 输出临时工作簿供渲染工具截图。
 
 ### 4.8 错误处理（FR-E）
 
-统一为模型可读的错误，包含路径、原因、下一步建议：
+预期失败以结构化数据返回，而不是字符串：
+
+```json
+{ "ok": false, "error": { "code": "FILE_BUSY", "message": "…", "hint": "…", "retryable": true, "detail": "…" } }
+```
+
+- `code`：稳定机器码（`FILE_NOT_FOUND`、`VERSION_CONFLICT`、`SANDBOX_DENIED`、`OFFICE_UNAVAILABLE`、`XLS_WRITE_UNSUPPORTED`…）。
+- `retryable`：瞬时错误（`EBUSY`/`EAGAIN` → `FILE_BUSY`、写入/备份失败、审批通道暂时不可用）为 `true`，参数与格式错误为 `false`。
+- `hint`：具体的下一步；`zh` 语言下 `message` 为中文，英文原文保留在 `detail`。
+- 未分类的内部异常同样包装为 `XLSX_ERROR`，不让进程悬挂。
 
 | 场景 | 行为 |
 |---|---|
-| 文件不存在 / 非普通文件 | `cannot ...: not found` / `not a regular file` |
-| 扩展名不支持 | 明确说明支持 `.xlsx/.xlsm/.xltx/.xltm`；`.xls`/`.xlsb`/`.ods` 给转换建议 |
+| 文件不存在 / 非普通文件 | `FILE_NOT_FOUND` / `NOT_A_FILE`，hint 提示检查路径 |
+| 扩展名不支持 | `UNSUPPORTED_FORMAT`，明确 `.xlsx/.xlsm/.xltx/.xltm` 与经 Office 引擎的 `.xls/.ods`；`.xlsb` 明确拒绝 |
+| 文件被 Excel/WPS 占用 | `FILE_BUSY`，`retryable: true` |
 | 加密（CFB/OLE 头） | 拒绝：需要先解除密码 |
 | 数字签名 | 拒绝编辑：会破坏签名；只读可用 |
-| ZIP 损坏 | 报 `invalid xlsx package`，建议用 Office 修复 |
-| 严格 OOXML / 宏 | 允许读写；宏原样保留；严格模式给警告 |
-| 版本冲突 | `source changed since it was read (expected ... got ...)` |
+| ZIP 损坏 | `ZIP_INVALID`，建议用 Office 修复或恢复备份 |
+| 版本冲突 | `VERSION_CONFLICT`，hint 要求重新读取 |
+| 沙箱只读 | `SANDBOX_DENIED`，不产生任何写入 |
+| 工作区外写入且无法审批 | `APPROVAL_REQUIRED`，失败关闭 |
+| Office 引擎缺失 | `OFFICE_UNAVAILABLE`，其余 OOXML 工具继续可用 |
 | 参数错误 | 指出具体操作序号与字段 |
 | 超过大小/单元格上限 | 指出限额并建议分段读取或缩小范围 |
+
+### 4.9 P2 体验与生态（FR-X）
+
+**Config 与设置页（FR-X1）**：`index.js` 导出 schemastery `Config`（从 `DSH_INSTALL_DIR` 解析宿主的 schemastery，缺失时无 schema 加载）。字段全部 `.volatile()`，在 **设置 → 插件** 里可改、可校验、即时生效：
+
+| 字段 | 默认 | 语义 |
+|---|---|---|
+| `backup` | `true` | 写入前备份 |
+| `backupDir` | `''` | 空值 = `<工作区>/.dsh-xlsx/backups`；相对路径按工作区解析 |
+| `keepBackups` | `20` | 每个工作簿保留的备份数 |
+| `backupMaxAgeDays` | `14` | 备份保留天数 |
+| `maxFileBytes` | `67108864` | 单文件上限 |
+| `audit` | `true` | 写入审计日志 |
+| `visualMode` | `compare` | 编辑后视觉模式：`off`/`compare`/`capture` |
+| `locale` | `auto` | 工具描述与错误消息语言：`auto`/`en`/`zh` |
+
+**工作区可见状态（FR-X2）**：备份、`audit.jsonl`、视觉基线、转换缓存统一放 `<工作区>/.dsh-xlsx/`，便于用户查看与清理。
+
+**Client 插件（FR-X3）**：`client.js` 为十个工具注册 `tool.call.toolview` 卡片：`xlsx_read` 表格预览、`xlsx_edit` 前后对比高亮 + diff、`xlsx_backup` 备份时间线、`xlsx_audit` 时间线、`xlsx_visual` 差异摘要、`xlsx_batch` 逐文件结果；编辑卡片带"回滚"按钮，通过 `ctx.remote.commands.execute` 调用 `/xlsx-rollback`。
+
+**自动视觉校验（FR-X4）**：`xlsx_edit` 提交后按 `visualMode` 自动渲染并与基线比较；首次保存基线，之后返回 `identical`/`changedRatio`。`xlsx_visual` 还支持 `expected`：直接与用户给出的期望 PNG 比较。渲染失败只降级为 `visual.skipped`，不影响编辑。
+
+**批量与审计（FR-X5）**：`xlsx_batch` 支持共享或逐文件操作，单文件失败不污染其他文件；审计记录 `{ts, tool, actor{sessionId,user}, path, version, previousVersion, changes, cells, backup, restore, convertedFrom, savedAs}`。
+
+**沙箱对齐（FR-X6）**：写入前读取 `ctx.sandboxPolicy`：`read-only` 拒绝；`workspace-write` 放行工作区/额外根目录，越界走 `ctx.approval.request`；`danger-full-access` 放行。无沙箱服务时保持历史行为。
+
+**i18n（FR-X7）**：`locale` 决定工具描述、标题与错误消息；中文错误按错误码给出中文摘要，英文细节保留在 `detail`。
+
+**.xls 兼容（FR-X8）**：`.xls`/`.ods` 通过 `ctx.officeKit.convertTo` 转成 `.xlsx` 后读取/计算/编辑；编辑结果另存 `.xlsx`（`saveAs` 可指定），源文件不动；`xlsx_convert` 提供显式转换；`xlsx_visual` 直接渲染原文件；`xlsx_backup` 对原始字节做备份/恢复。不写 BIFF。
 
 ---
 
@@ -236,15 +307,18 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 | ID | 类别 | 要求 |
 |---|---|---|
 | NFR-1 | 保真 | 未修改部件字节级不变；修改后的文件可被 openpyxl 与 Excel/WPS 打开 |
-| NFR-2 | 安全 | 不执行宏、不联网、不解析外部链接；不把文件内容写到工作区之外（备份除外） |
+| NFR-2 | 安全 | 不执行宏、不联网、不解析外部链接；写入遵守沙箱策略与审批 |
 | NFR-3 | 性能 | 5 MB / 5 万单元格工作簿读取 < 2 s，单次编辑 < 3 s（本机 SSD 基准） |
 | NFR-4 | 内存 | 默认单文件 ≤ 64 MB；单个工作表 XML ≤ 96 MB；超限拒绝编辑并说明 |
 | NFR-5 | 依赖 | 运行时零 npm 依赖，仅 Node 内置模块（`fs`、`path`、`zlib`、`crypto`、`os`） |
 | NFR-6 | 兼容 | DSH ≥ 0.2.2-rc.5；Node ≥ 22；Windows / macOS / Linux |
 | NFR-7 | 可安装 | 本地目录 `install_bundle`；GitHub 仓库可作为 pnpm git spec 安装 |
 | NFR-8 | Token | `xlsx_read` 默认只返回请求区域；样式稀疏；单次结果建议 ≤ 2 万字符，超限截断 |
-| NFR-9 | 可观测 | 返回版本令牌、备份路径、差异、警告；失败不改变原文件 |
+| NFR-9 | 可观测 | 返回版本令牌、备份路径、差异、审计路径、警告；失败不改变原文件 |
 | NFR-10 | 可测试 | 纯函数内核 + Node 测试脚本；openpyxl 交叉验证；不依赖 Excel 安装 |
+| NFR-11 | 审计 | 每次提交写入 `.dsh-xlsx/audit.jsonl`，含可恢复该版本的备份 id；日志 > 8 MB 轮转 |
+| NFR-12 | 沙箱 | 与 DSH 文件策略一致：只读拒绝、工作区外需审批、审批不可用则失败关闭 |
+| NFR-13 | 视觉 | 渲染失败/引擎缺失只降级为 `visual.skipped`，永不阻塞编辑；基线可删除重采 |
 
 ---
 
@@ -253,7 +327,8 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 ### 6.1 架构
 
 ```
-index.js                 插件入口：apply(ctx)、注册 4 个工具、presentCall
+index.js                 插件入口：apply(ctx)、volatile Config、注册 10 个工具
+client.js                Client 工具卡片：预览、diff 高亮、备份时间线、一键回滚
 src/tools.js             工具定义、参数校验、输出渲染
 src/excel/workbook.js    打开/保存工作簿包，部件关系、工作表管理、特性盘点
 src/excel/sheet.js       工作表 XML 读取/写入、行列/合并/冻结/筛选
@@ -283,8 +358,8 @@ src/excel/errors.js      统一错误
 | `.xlsm` / `.xltm` | ✅ | ✅ | `vbaProject.bin` 原样保留；不执行宏 |
 | `.xltx` | ✅ | ✅ | 模板 |
 | `.xlsb` | ❌ | ❌ | 二进制部件，明确拒绝 |
-| `.xls` | ❌ | ❌ | OLE 复合文档，建议先转换 |
-| `.ods` | ❌ | ❌ | 非 OOXML，建议先转换 |
+| `.xls` | ✅（Office 引擎转换） | ⚠️ 另存 `.xlsx` | 不写 BIFF；`saveAs` 可指定输出 |
+| `.ods` | ✅（Office 引擎转换） | ⚠️ 另存 `.xlsx` | 同上 |
 | 加密工作簿 | ❌ | ❌ | CFB 容器，需先解除密码 |
 | 数字签名 | ✅ | ❌ | 编辑会破坏签名 |
 | 严格 OOXML | ⚠️ | ⚠️ | 读取尽力；编辑给警告 |

@@ -2,14 +2,46 @@
  * dsh-xlsx-native — native OOXML read/edit tools for DeepSeek Harness.
  *
  * The plugin has no runtime npm dependencies. It imports only Node built-ins
- * and its own modules, registers four model-facing tools on the Host, and
- * preserves every package part it does not intentionally edit.
+ * and its own modules, registers ten model-facing tools on the Host
+ * (inspect/read/create/edit/calc/backup/batch/visual/audit/convert), one
+ * `xlsx-rollback` slash command, and a workspace-visible state directory
+ * (`.dsh-xlsx/`) for backups, the audit trail and visual baselines.
+ *
+ * `Config` adds a schema so Settings > Plugins can edit the live knobs. The
+ * schema is built with the schemastery copy shipped with this DSH installation
+ * (resolved from `DSH_INSTALL_DIR`); when that copy cannot be imported — plain
+ * Node tests, an SDK embedding without the harness packages — the plugin loads
+ * without a schema and keeps the same defaults.
  */
 
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { registerTools } from './src/tools.js'
 
 export const name = 'xlsx-native'
 export const inject = ['tools']
+
+let Config
+try {
+  const z = await loadSchema()
+  if (z !== undefined) {
+    Config = z.object({
+      backup: z.boolean().default(true).description('Create a backup before every write (写入前自动备份)').volatile(),
+      backupDir: z.string().default('').description('Backup directory; empty means <workspace>/.dsh-xlsx/backups (空值表示工作区 .dsh-xlsx/backups)').volatile(),
+      keepBackups: z.number().min(1).max(200).default(20).description('Newest backups kept per workbook (每个工作簿保留的备份数)').volatile(),
+      backupMaxAgeDays: z.number().min(0).max(3650).default(14).description('Delete backups older than this many days (备份保留天数)').volatile(),
+      maxFileBytes: z.number().min(1024).max(536870912).default(67108864).description('Refuse workbooks larger than this many bytes (最大工作簿字节数)').volatile(),
+      locale: z.union([z.const('auto'), z.const('en'), z.const('zh')]).default('auto').description('Tool descriptions and error messages: auto, en or zh (工具与错误消息语言)').volatile(),
+      audit: z.boolean().default(true).description('Append every committed change to .dsh-xlsx/audit.jsonl (记录审计日志)').volatile(),
+      visualMode: z.union([z.const('off'), z.const('compare'), z.const('capture')]).default('compare').description('After an edit: compare the render with its baseline, capture a baseline, or skip (编辑后视觉校验模式)').volatile(),
+    })
+  }
+} catch {
+  // A missing schema must never prevent the tools from loading.
+  Config = undefined
+}
+
+export { Config }
 
 /**
  * Register the XLSX tools. Returning the disposer lets Cordis unload the
@@ -19,4 +51,30 @@ export const inject = ['tools']
  */
 export function apply(ctx, config) {
   return registerTools(ctx, config)
+}
+
+/**
+ * Import the schemastery copy owned by this DSH installation.
+ * @returns {Promise<any>}
+ */
+async function loadSchema() {
+  const candidates = []
+  const install = process.env.DSH_INSTALL_DIR
+  if (typeof install === 'string' && install !== '') {
+    // <app root>/dsh/node_modules/@deepseek-ai/dsh  ->  @deepseek-ai/schemastery
+    candidates.push(path.resolve(install, '..', 'schemastery', 'lib', 'index.mjs'))
+  }
+  try {
+    const resolved = import.meta.resolve?.('@deepseek-ai/schemastery')
+    if (typeof resolved === 'string') candidates.push(resolved)
+  } catch { /* not installed next to this package */ }
+  for (const candidate of candidates) {
+    try {
+      const url = candidate.startsWith('file:') ? candidate : pathToFileURL(candidate).href
+      const module = await import(url)
+      const z = module.default ?? module
+      if (typeof z?.object === 'function') return z
+    } catch { /* try the next candidate */ }
+  }
+  return undefined
 }

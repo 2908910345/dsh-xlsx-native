@@ -197,7 +197,7 @@ export function readWorkbookRange(workbook, args, file) {
     if (includeStyles && cell.style !== 0) {
       const key = String(cell.style)
       if (styleDefs[key] === undefined) {
-        const description = styles.describe(cell.style)
+        const description = styles.describe(cell.style, args.styleDetail === 'full' ? 'full' : 'compact')
         styleDefs[key] = description ?? {}
       }
       cellStyles[cell.ref] = cell.style

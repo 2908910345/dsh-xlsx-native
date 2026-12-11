@@ -38,11 +38,22 @@ export async function statRegularFile(filePath) {
     stat = await fs.stat(filePath)
   } catch (error) {
     if (error instanceof Error && error.code === 'ENOENT') {
-      fail('FILE_NOT_FOUND', `cannot read "${filePath}": file not found`)
+      fail('FILE_NOT_FOUND', `cannot read "${filePath}": file not found`, 'Check the path and retry.', {
+        zh: `无法读取 "${filePath}"：文件不存在`,
+        zhHint: '检查路径后重试。',
+      })
     }
-    fail('FILE_ACCESS', `cannot read "${filePath}": ${error instanceof Error ? error.message : String(error)}`)
+    fail('FILE_ACCESS', `cannot read "${filePath}": ${error instanceof Error ? error.message : String(error)}`, 'Check the file permissions and retry.', {
+      zh: `无法读取 "${filePath}"：${error instanceof Error ? error.message : String(error)}`,
+      zhHint: '检查文件权限后重试。',
+    })
   }
-  if (!stat.isFile()) fail('NOT_A_FILE', `cannot read "${filePath}": not a regular file`)
+  if (!stat.isFile()) {
+    fail('NOT_A_FILE', `cannot read "${filePath}": not a regular file`, 'Pass a workbook file path.', {
+      zh: `无法读取 "${filePath}"：不是普通文件`,
+      zhHint: '请传入工作簿文件路径。',
+    })
+  }
   return stat
 }
 
@@ -50,7 +61,10 @@ export async function statRegularFile(filePath) {
 export async function readFileBounded(filePath, maxBytes) {
   const stat = await statRegularFile(filePath)
   if (stat.size > maxBytes) {
-    fail('FILE_TOO_LARGE', `"${filePath}" is ${stat.size} bytes; the configured limit is ${maxBytes} bytes`, 'Increase maxFileBytes in the plugin config or split the workbook.')
+    fail('FILE_TOO_LARGE', `"${filePath}" is ${stat.size} bytes; the configured limit is ${maxBytes} bytes`, 'Increase maxFileBytes in the plugin config or split the workbook.', {
+      zh: `"${filePath}" 有 ${stat.size} 字节，超过配置上限 ${maxBytes} 字节`,
+      zhHint: '在插件设置里调大 maxFileBytes，或拆分工作簿。',
+    })
   }
   const buffer = await fs.readFile(filePath)
   return { buffer, stat }

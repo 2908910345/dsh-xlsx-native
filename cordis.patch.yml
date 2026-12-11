@@ -1,15 +1,19 @@
 # dsh-xlsx-native — bundle patch
 #
 # One Host plugin row. The plugin registers xlsx_inspect, xlsx_read,
-# xlsx_edit and xlsx_backup on ctx.tools.
+# xlsx_create, xlsx_edit, xlsx_calc, xlsx_backup, xlsx_batch, xlsx_visual,
+# xlsx_audit and xlsx_convert on ctx.tools, the /xlsx-rollback command, and a
+# Client tool-card view (client.js) for every workbook tool.
 #
-# Optional config (all have safe defaults):
+# Config fields are volatile: Settings > Plugins edits them live.
 #   maxFileBytes      refuse workbooks larger than this (default 67108864 = 64 MiB)
 #   backup            create a backup before each successful write (default true)
-#   backupDir         absolute directory for backups; default is
-#                     <system temp>/dsh-xlsx/backups/<workbook-hash>/
+#   backupDir         backup directory; default <workspace>/.dsh-xlsx/backups
 #   keepBackups       newest backups kept per workbook (default 20)
 #   backupMaxAgeDays  delete backups older than this (default 14)
+#   audit             append changes to <workspace>/.dsh-xlsx/audit.jsonl (default true)
+#   visualMode        off | compare | capture after each edit (default compare)
+#   locale            auto | en | zh tool text and error messages
 #
 # Example:
 #   - insert:
@@ -18,6 +22,7 @@
 #         config:
 #           backup: true
 #           keepBackups: 30
+#           visualMode: compare
 - insert:
     - id: xlsx-native
       name: dsh-xlsx-native

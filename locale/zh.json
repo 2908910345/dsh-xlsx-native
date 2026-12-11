@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "XLSX 原生表格",
-    "description": "用原生 OOXML 工具读写 Excel，不再重建整个工作簿。xlsx_inspect 与 xlsx_read 查看工作表、值、公式、样式、合并和布局；xlsx_edit 写入值、公式、样式、合并、行列、冻结、筛选、工作表与定义名称。每次编辑都会自动备份、原子写入并重新打开校验，图表、透视缓存、图片、批注和 VBA 原样保留。xlsx_backup 可列出或恢复备份。公式不会由 DSH 计算：工作簿会标记为打开时全量重算。支持 .xlsx、.xlsm、.xltx、.xltm；拒绝 .xls、.xlsb、.ods 与加密工作簿。",
+    "description": "用原生 OOXML 工具读取、新建和编辑 Excel，不重建整个工作簿。xlsx_inspect 与 xlsx_read 查看工作表、值、公式、样式、合并和布局；xlsx_create 新建工作簿或复制模板；xlsx_edit 写入值、公式、样式、合并、行列、冻结、筛选、工作表与定义名称，还能插入/删除行列（同步平移公式、定义名称、表格、筛选、验证、图表系列与透视缓存源）、追加行、排序、去重与查找替换。工作表改名会同步改写同一批引用；写合并区的隐藏成员会被拒绝；没有实际变化的编辑不会重写文件。每次编辑都在 <工作区>/.dsh-xlsx 下备份、原子写入、重新打开校验并写入审计日志。xlsx_calc 用 56 个常用函数即时求值；xlsx_batch 一次处理多个工作簿；xlsx_visual 把工作表渲染成 PNG 并与基线比较；xlsx_audit 查询谁改了什么；xlsx_convert 通过 Host 的 Office 引擎导入旧版 .xls/.ods。错误以 {code, message, hint, retryable} 结构化返回；写入遵守会话的沙箱与审批策略；备份、审计、语言、视觉模式与大小限制可在插件设置页直接修改；Client 卡片展示工作表预览、差异高亮、备份时间线与一键回滚。支持 .xlsx、.xlsm、.xltx、.xltm，以及经 Office 引擎转换的 .xls/.ods。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

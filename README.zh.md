@@ -1,6 +1,6 @@
 # dsh-xlsx-native
 
-给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：四个工具完成"看懂、读取、编辑、回滚"。
+给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：十个工具完成"看懂、读取、编辑、批量、审计、视觉校验、回滚"。
 
 [English](README.md)
 
@@ -22,10 +22,16 @@
 |---|---|
 | `xlsx_inspect` | 工作簿总览：工作表与可见性、已用区域、表格、图表、图片、批注、数据验证、条件格式、定义名称、样式库、警告、版本令牌。只读。 |
 | `xlsx_read` | 读取指定区域：二维值、稀疏公式、去重样式、日期类型、合并、布局（冻结/筛选/行高/列宽），可选验证、批注、超链接、表格、条件格式。只读。 |
-| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、冻结、筛选、布局、工作表增删改移复制、定义名称。 |
-| `xlsx_backup` | 列出自动备份，或恢复指定备份（恢复前会再备份当前文件）。 |
+| `xlsx_create` | 新建 `.xlsx`：空白工作簿、多工作表，或字节级复制模板；可在同一次调用里写表头、公式、样式、列宽、冻结、筛选、表格与定义名称。 |
+| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、插入/删除行列、追加行、排序、去重、查找替换、冻结、筛选、布局、工作表增删改移复制、定义名称。 |
+| `xlsx_calc` | 用内置引擎计算工作簿中的公式（SUM/AVERAGE/IF/VLOOKUP/COUNTIF 等 56 个函数），把结果与文件里的缓存值对比，返回 `calculated`、`mismatch`、`unsupported`。只读。 |
+| `xlsx_backup` | 列出自动备份，或恢复指定备份（恢复前会再备份当前文件）。Client 卡片提供一键回滚（走 `/xlsx-rollback` 命令）。 |
+| `xlsx_batch` | 一次调用对多个工作簿应用同一组操作，或逐文件操作；每个文件独立事务，支持 `continueOnError` 与 `dryRun`，返回逐文件结果。 |
+| `xlsx_visual` | 通过 Host 的 Office 引擎把工作表/区域渲染成 PNG，并与基线比较：`render`、`capture`、`compare`，返回变化像素比例和差异区域。 |
+| `xlsx_audit` | 读取 `.dsh-xlsx/audit.jsonl`：谁在何时改了哪个文件、哪些单元格、用哪个备份恢复该版本。 |
+| `xlsx_convert` | 通过 Host 的 Office 引擎把 `.xls`/`.ods` 转成真正的 `.xlsx`（源文件不变）。 |
 
-支持 `.xlsx`、`.xlsm`、`.xltx`、`.xltm`。`.xls`、`.xlsb`、`.ods`、加密工作簿和数字签名工作簿会被拒绝，并给出下一步建议。
+支持 `.xlsx`、`.xlsm`、`.xltx`、`.xltm`；`.xls`/`.ods` 通过 Host 的 Office 引擎读取、计算和转换（编辑结果另存为 `.xlsx`）。`.xlsb`、加密工作簿和数字签名工作簿会被拒绝，并给出下一步建议。
 
 ## 安装
 
@@ -39,7 +45,7 @@
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册四个工具。
+无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十个工具、`/xlsx-rollback` 命令，以及每个工具对应的 Client 卡片视图。
 
 ### 从 GitHub
 
@@ -53,16 +59,23 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 
 ### 可选配置
 
+每个字段都能在 **设置 → 插件 → XLSX 原生表格** 里直接修改（字段声明为 volatile，改完即时生效，无需重启插件）；也可以在 profile 行或安装时传入同样的键：
+
 ```yaml
 - id: xlsx-native
   name: dsh-xlsx-native
   config:
     maxFileBytes: 67108864   # 超过则拒绝
     backup: true             # 每次成功写入前备份
-    backupDir: null          # 默认 <系统临时目录>/dsh-xlsx/backups/<文件哈希>/
+    backupDir: ''            # 默认 <工作区>/.dsh-xlsx/backups
     keepBackups: 20
     backupMaxAgeDays: 14
+    audit: true              # 写入 <工作区>/.dsh-xlsx/audit.jsonl
+    visualMode: compare      # off | compare | capture，每次编辑后
+    locale: auto             # auto | en | zh
 ```
+
+备份、审计、视觉基线和转换临时文件都放在 `<会话工作区>/.dsh-xlsx/`，看得见、方便清理。切换语言后错误消息立即生效；工具描述与卡片标题在插件重新加载（下次启动 DSH 或重新启用插件）后更新。
 
 ## 快速开始
 
@@ -128,7 +141,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 - `warnings`：公式未计算、图表/透视未刷新、宏/严格模式提示
 - `featuresBefore` / `featuresAfter`：图表、图片、表格、批注、定义名称、宏数量对比
 
-`dryRun: true` 会完整计算并校验，但不写文件。
+`dryRun: true` 会完整计算并校验，但不写文件。返回的 `version`、`bytes` 是磁盘上的当前值；`wouldBeVersion`、`wouldBeBytes` 是真正写入后会得到的结果。
 
 ## 操作一览
 
@@ -140,6 +153,12 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 | `merge` / `unmerge` | `sheet?`、`range` | 重叠合并报错；取消不存在的合并报错。 |
 | `column` | `sheet?`、`columns`、`width?`、`hidden?`、`style?` | 列选择支持 `"A:C"`、`"A"` 或数组。 |
 | `row` | `sheet?`、`rows`、`height?`、`hidden?`、`style?` | 行选择支持 `"2:5"`、`"7"` 或数组。 |
+| `insertRows` / `deleteRows` | `sheet?`、`rows` | 插入/删除行，例如 `"3"`、`"5:7"`。公式、合并、筛选、验证、超链接、定义名称、表格、图表系列会同步平移/收缩；数组公式被切开时拒绝。 |
+| `insertColumns` / `deleteColumns` | `sheet?`、`columns` | 插入/删除列，例如 `"B"`、`"C:D"`。列宽/隐藏列、表格列、定义名称一并调整。 |
+| `append` | `sheet?`、`values`、`formulas?`、`styles?`、`style?`、`table?` | 在真实末行之后追加行；`table` 为表名或 `true` 时扩展表格范围；自动继承上方行的样式，并扩展自动筛选。 |
+| `sort` | `sheet?`、`range`、`keys`、`hasHeader?` | 多键排序；`keys` 为 `{column: "B", order: "desc"}` 数组，列可用字母或区域内 1 基序号；公式随行平移。 |
+| `dedupe` | `sheet?`、`range`、`keys?`、`hasHeader?`、`keep?` | 按列去重并删除重复行（`keep` 默认 `first`），下方行随之上移。 |
+| `replace` | `sheet?`、`range?`、`find`、`replace`、`target?`、`matchCase?`、`regex?`、`wholeCell?` | 默认在整表的值与公式中查找替换；`target` 可限定 `values`/`formulas`。 |
 | `freeze` | `sheet?`、`cell` | `B2` 冻结一行一列；省略 `cell` 取消冻结。 |
 | `autofilter` | `sheet?`、`range` | 省略 `range` 取消筛选。 |
 | `layout` | `sheet?`、`defaultRowHeight?`、`defaultColWidth?`、`showGridLines?`、`tabColor?` | `tabColor: "none"` 清除。 |
@@ -159,37 +178,81 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 3. 在内存中应用全部操作，只重新序列化被修改的 XML 部件；
 4. 保存到缓冲区，重新打开，检查关系与每个被编辑单元格；
 5. 再次读取磁盘文件，检测并发外部修改；
-6. 写备份（默认系统临时目录，按工作簿路径哈希隔离）；
+6. 写备份（默认 `<工作区>/.dsh-xlsx/backups`，按工作簿路径哈希隔离）；
 7. 在同目录写临时文件、fsync、重命名覆盖原文件；
-8. 重新打开写入后的文件并再次校验；任一步失败则恢复原字节。
+8. 重新打开写入后的文件并再次校验；任一步失败则恢复原字节；
+9. 把这次变更追加到 `<工作区>/.dsh-xlsx/audit.jsonl`（操作者、路径、前后版本、变更单元格、备份 id 和恢复调用）。
 
 测试会逐字节比较未修改的 ZIP 部件。图表、图片、透视缓存、表格定义、批注、VML 绘图和 `vbaProject.bin` 从不重建。
 
+### 结构化错误与沙箱
+
+预期失败以数据形式返回，而不是抛一段字符串，模型可以按 `code` 分支并对瞬时占用自动重试：
+
+```json
+{ "ok": false, "error": { "code": "FILE_BUSY", "message": "…", "hint": "…", "retryable": true } }
+```
+
+每次写入前都会按会话的 DSH 沙箱策略检查：`read-only` 拒绝写入；`workspace-write` 允许工作区与登记过的额外根目录，越界写入走 Host 审批通道；`danger-full-access` 不限制。审批被拒绝或不可用时返回 `SANDBOX_DENIED` / `APPROVAL_REQUIRED`，不会碰文件。
+
+### 视觉校验
+
+`xlsx_visual` 通过 Host 的 `officeKit` 服务把工作表（或 A1 区域）渲染成 PNG，并与 `.dsh-xlsx/visual/` 里的基线逐像素比较：
+
+- `capture`：把当前渲染保存为基线；
+- `compare`：返回 `identical`、`changedPixels`、`changedRatio`、变化区域包围盒与最多 20 个合并区域，并写出红色叠加的差异图；传 `expected: "reference.png"` 可与显式期望图比较，而不是与基线比较；
+- `render`：只出图，不改基线。
+
+`xlsx_edit` 在真正写入后也会自动做一次（默认 `visualMode: compare`）：第一次编辑保存基线，后续编辑报告视觉结果是否变化。Office 引擎不可用或渲染失败只会附加 `visual: { skipped, reason }`，不会让编辑失败。
+
+### 批量与审计
+
+`xlsx_batch` 一次最多编辑 100 个工作簿。每个文件都是完整事务（版本守卫、备份、原子写入、校验、审计）；`continueOnError: false` 会在第一个失败处停止，其余标记为 `skipped`。`xlsx_audit` 读取 JSONL 审计记录，可按路径、会话、工具和时间过滤，每条都带可恢复该版本的备份 id。
+
 ## 限制
 
-- **不计算公式**：写入的公式没有缓存值；工作簿会设置 `fullCalcOnLoad="1"`，由 Excel/WPS 打开时重算。若要在 DSH 内刷新计算结果，可加载 `office` 技能后使用内置 `office_recalculate`。
-- **图表/透视表只保留不刷新**：若依赖被改数据，请在 Excel/WPS 中刷新。
-- **不支持插入/删除行列**：避免静默改写公式、合并与引用；请用 `set` 块写入，或用工作表复制/移动。
+- **公式不落缓存值**：写入的公式没有缓存值；工作簿会设置 `fullCalcOnLoad="1"`，由 Excel/WPS 打开时重算。内置的 `xlsx_calc` 与 `xlsx_edit` 的 `calculation` 结果用 56 个常用函数的子集即时求值，用于"改完先看对不对"；它不覆盖所有 Excel 函数，最终结果仍以 Excel/WPS 为准。
+- **图表/透视表只保留不刷新**：若依赖被改数据，请在 Excel/WPS 中刷新；插删行列会平移图表系列与透视缓存源，但透视表本身需要刷新。
+- **插入/删除行列会改写引用**：公式、定义名称、合并、筛选、验证、超链接、表格范围与图表系列同步平移/收缩；做不到的（数组公式被切开、数据透视表内部字段、图片锚点）会给出明确警告或拒绝。
 - **不编辑图表、透视表、切片器、VBA**：这些部件只透传。
+- **工作表改名会改写引用**：公式、条件格式与数据验证公式、内部超链接、定义名称、图表系列、透视缓存源与表格公式都会指向新名称，并返回改写了多少处；仅大小写变化的改名不改写文本，因为 Excel 引用不区分大小写。
+- **合并单元格只接受写入左上角锚点**：写入其它成员会"保存成功但永远不显示"，因此直接拒绝，并在提示里给出锚点地址。
 - **共享公式已处理**：读取时把依赖单元格还原为平移后的公式；编辑其中任一单元格会把整个共享组展开为普通公式，其余单元格继续可用。数组公式/数据表公式覆盖的单元格拒绝单格编辑。
-- **拒绝旧版/二进制格式**：`.xls`、`.xlsb`、`.ods`；加密和签名工作簿需先解锁或另存副本。
+- **没有实际变化的编辑不写盘**：重复设置相同的冻结、筛选、列宽、样式或值会返回 `unchanged: true`，文件字节不变，`version` 令牌也不会变。
+- **旧格式走 Office 引擎**：`.xls`/`.ods` 先由 Host 的 `officeKit` 服务转成 `.xlsx` 再交给 OOXML 引擎；转换可能规范化公式、图表和格式，而且本插件不写 BIFF——编辑 `.xls` 会另存同名 `.xlsx`（可用 `saveAs` 指定路径），源文件保持不动。`.xlsb` 仍不支持；加密和签名工作簿需先解锁或另存副本。
+- **视觉基线按工作簿/工作表/区域/DPI 区分**：改 DPI 或区域会生成独立基线；删除 `.dsh-xlsx/visual` 里的条目会在下次 compare 时重新采集。渲染受 Host Office 引擎限制（2400 万像素、32 MiB PNG），且永远不会阻塞编辑。
 - **严格 OOXML** 可读，新增工作表使用严格关系类型；但结构编辑仍可能不被所有编辑器接受，会返回警告。
-- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次样式/读取块 20 000 单元格、行布局操作 50 000 行；超过内存保护阈值会拒绝而不是半途修改。
+- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次 `set` 块 200 000 单元格、单次样式/清除块 20 000 单元格、行布局操作 50 000 行；超过内存保护阈值会拒绝而不是半途修改。
 
 ## 工作原理
 
 ```
-index.js                 插件入口 apply(ctx)
-src/tools.js             四个工具定义与请求处理
+index.js                 插件入口 apply(ctx)、volatile Config
+client.js                Client 卡片：表格预览、diff 高亮、备份时间线、一键回滚
+src/tools.js             十个工具定义、沙箱检查、审计、旧格式桥接
 src/excel/zip.js         零依赖 ZIP 读写（zlib + CRC32）
 src/excel/xml.js         保留未知元素的轻量 XML DOM
 src/excel/workbook.js    包模型：部件、关系、内容类型、工作表、样式
 src/excel/styles.js      样式描述与去重创建
 src/excel/sheet.js       流式读取 + 目标部位写入
+src/excel/refs.js        A1 引用与范围
+src/excel/shift.js       插删行列时的引用平移（公式/定义名称/表格/图表）
+src/excel/structure.js   行列结构编辑与部件级引用修补
+src/excel/tables.js      表格（ListObject）读写
+src/excel/create.js      新建工作簿 / 模板复制
+src/excel/evaluate.js    公式求值引擎（56 个函数）
 src/excel/read.js        xlsx_inspect / xlsx_read 输出
-src/excel/edit.js        操作、事务、校验
+src/excel/edit.js        操作、事务、校验、追加/排序/去重/替换
 src/excel/backup.js      备份列表/创建/恢复
 src/excel/fsutil.js      原子写、版本哈希、按文件串行
+src/excel/office.js      Host officeKit 桥接（.xls/.ods 与渲染）
+src/excel/visual.js      基线采集与 PNG 比较
+src/excel/png.js         PNG 编解码、像素 diff 与叠加图（仅 zlib）
+src/excel/audit.js       JSONL 审计与恢复入口
+src/excel/sandbox.js     DSH 沙箱策略与审批对齐
+src/excel/workspace.js   工作区可见状态路径（.dsh-xlsx）
+src/excel/errors.js      错误码、可重试分类、结构化工具错误
+src/excel/locale.js      中英文工具文案与提示
 ```
 
 XML 层保留未知元素、属性和命名空间前缀，因此含绘图、表格、条件格式和扩展的工作表在单元格编辑后仍然完整。
@@ -207,12 +270,24 @@ node test/inspect.test.mjs
 node test/edit.test.mjs
 node test/file-edit.test.mjs
 node test/structure.test.mjs
+node test/shift.test.mjs
+node test/structural-ops.test.mjs
+node test/transform.test.mjs
+node test/create.test.mjs
+node test/evaluate.test.mjs
+node test/preview.test.mjs
+node test/png.test.mjs
+node test/tools.test.mjs
+node test/p2.test.mjs
+node test/client.test.mjs
 node test/macro.test.mjs
 node test/xlsxwriter.test.mjs
 node test/shared-formula.test.mjs
 
-# 独立用 openpyxl 校验编辑后的文件
+# 独立用 openpyxl 校验编辑/结构/新建后的文件
 & "$PYTHON" test/validate_edited.py
+& "$PYTHON" test/validate_structural.py
+& "$PYTHON" test/validate_created.py
 ```
 
 `test/fixtures/rich.xlsx` 含图表、图片、表格、批注、超链接、条件格式、数据验证、定义名称、隐藏表、图表工作表和大量样式；`test/fixtures/macro.xlsm` 用于校验 VBA 部件字节保真。
