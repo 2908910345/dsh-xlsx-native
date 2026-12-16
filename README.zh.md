@@ -16,6 +16,15 @@
 - **不盲改**：写入前可读样式、日期、合并、冻结、筛选、列宽行高。
 - **失败可恢复**：自动备份、`expectVersion` 版本守卫、原子重命名、备份恢复工具。
 
+## 默认使用原生工具
+
+安装后不需要每次对模型说“只用这个插件”。Host 提供 skill 和 system prompt 服务时，插件会自动做两件事：
+
+- 注册一个同名的运行时 `office-xlsx` skill，覆盖 DSH 自带的 `office-xlsx` skill。内置版本开头写着“除非用户或 AGENTS.md 指定其他库，否则用 openpyxl 和 pandas”，这正是之前必须口头强调的原因。覆盖后，模型通过原有的 `office` → `office-xlsx` 路由读到的就是这套 `xlsx_*` 流程。
+- 注册一条 system prompt 指令：当前步骤能看到 `xlsx_inspect` 时，要求模型对 `.xlsx`、`.xlsm`、`.xltx`、`.xltm`、`.xls`、`.ods` 使用 `xlsx_*` 工具，不要写 Python 或 shell 脚本，也不要用通用的 `office_render`/`office_convert`/`office_recalculate` 工具处理 Excel，或为 Excel 任务调用 `load_workspace_dependencies`。
+
+用户明确要求 Python 流程时仍按用户要求执行。这是提示词层面的默认路由，不是工具级隔离；要完全关闭，停用插件即可。极简 Host 如果没有 skill 或 system prompt 服务，插件仍会正常注册工具。升级后请开新会话验证，已有会话历史里可能还留着旧的内置 skill 指令。
+
 ## 工具
 
 | 工具 | 作用 |
@@ -45,7 +54,7 @@
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十个工具、`/xlsx-rollback` 命令，以及每个工具对应的 Client 卡片视图。
+无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十个工具，在 Host 提供相关服务时覆盖内置 `office-xlsx` skill 并写入一条 Excel 默认路由提示词，同时注册 `/xlsx-rollback` 命令和每个工具对应的 Client 卡片视图。
 
 ### 从 GitHub
 
@@ -211,6 +220,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 
 ## 限制
 
+- **默认路由是提示词偏好，不是硬隔离**：skill 和 system prompt 会强烈引导模型走 `xlsx_*`，但模型仍可能在不常见的情况下选择其他路径；如果要求“绝不可能用 Python”，需要在专用 preset 中移除 shell 工具并限制 `load_workspace_dependencies`。
 - **公式不落缓存值**：写入的公式没有缓存值；工作簿会设置 `fullCalcOnLoad="1"`，由 Excel/WPS 打开时重算。内置的 `xlsx_calc` 与 `xlsx_edit` 的 `calculation` 结果用 56 个常用函数的子集即时求值，用于"改完先看对不对"；它不覆盖所有 Excel 函数，最终结果仍以 Excel/WPS 为准。
 - **图表/透视表只保留不刷新**：若依赖被改数据，请在 Excel/WPS 中刷新；插删行列会平移图表系列与透视缓存源，但透视表本身需要刷新。
 - **插入/删除行列会改写引用**：公式、定义名称、合并、筛选、验证、超链接、表格范围与图表系列同步平移/收缩；做不到的（数组公式被切开、数据透视表内部字段、图片锚点）会给出明确警告或拒绝。
@@ -230,6 +240,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 index.js                 插件入口 apply(ctx)、volatile Config
 client.js                Client 卡片：表格预览、diff 高亮、备份时间线、一键回滚
 src/tools.js             十个工具定义、沙箱检查、审计、旧格式桥接
+src/guidance.js          覆盖 office-xlsx skill 与 Excel 默认路由提示词
 src/excel/zip.js         零依赖 ZIP 读写（zlib + CRC32）
 src/excel/xml.js         保留未知元素的轻量 XML DOM
 src/excel/workbook.js    包模型：部件、关系、内容类型、工作表、样式
@@ -278,6 +289,7 @@ node test/evaluate.test.mjs
 node test/preview.test.mjs
 node test/png.test.mjs
 node test/tools.test.mjs
+node test/guidance.test.mjs
 node test/p2.test.mjs
 node test/client.test.mjs
 node test/macro.test.mjs

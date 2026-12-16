@@ -3,7 +3,10 @@
 # One Host plugin row. The plugin registers xlsx_inspect, xlsx_read,
 # xlsx_create, xlsx_edit, xlsx_calc, xlsx_backup, xlsx_batch, xlsx_visual,
 # xlsx_audit and xlsx_convert on ctx.tools, the /xlsx-rollback command, and a
-# Client tool-card view (client.js) for every workbook tool.
+# Client tool-card view (client.js) for every workbook tool. When the Host
+# exposes the skill and system prompt services, it also shadows the bundled
+# office-xlsx skill with a runtime skill and contributes a prompt section that
+# routes Excel work through these tools by default.
 #
 # Config fields are volatile: Settings > Plugins edits them live.
 #   maxFileBytes      refuse workbooks larger than this (default 67108864 = 64 MiB)

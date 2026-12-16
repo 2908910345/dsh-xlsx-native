@@ -7,6 +7,12 @@
  * `xlsx-rollback` slash command, and a workspace-visible state directory
  * (`.dsh-xlsx/`) for backups, the audit trail and visual baselines.
  *
+ * When the Host carries the skill and system prompt services, it also shadows
+ * the bundled `office-xlsx` skill with a runtime skill that routes Excel work
+ * through these tools, and contributes a standing prompt section that prefers
+ * them over Python. Both are optional services; the tool layer still loads
+ * without them.
+ *
  * `Config` adds a schema so Settings > Plugins can edit the live knobs. The
  * schema is built with the schemastery copy shipped with this DSH installation
  * (resolved from `DSH_INSTALL_DIR`); when that copy cannot be imported — plain
@@ -17,6 +23,7 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerTools } from './src/tools.js'
+import { registerExcelGuidance, registerExcelSkill } from './src/guidance.js'
 
 export const name = 'xlsx-native'
 export const inject = ['tools']
@@ -50,7 +57,23 @@ export { Config }
  * @param {any} [config]
  */
 export function apply(ctx, config) {
-  return registerTools(ctx, config)
+  const disposeTools = registerTools(ctx, config)
+
+  // Skills and the system prompt are optional: waiting for them in child
+  // fibers keeps the tool layer usable on a Host that mounts neither.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['skills'], child => {
+      registerExcelSkill(child)
+    })
+    ctx.inject(['systemPrompt'], child => {
+      registerExcelGuidance(child, ctx.tools)
+    })
+  } else {
+    if (ctx.skills !== undefined) registerExcelSkill(ctx)
+    if (ctx.systemPrompt !== undefined) registerExcelGuidance(ctx, ctx.tools)
+  }
+
+  return disposeTools
 }
 
 /**

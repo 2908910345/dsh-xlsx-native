@@ -16,6 +16,15 @@ Generic spreadsheet libraries load a workbook into their own model and save ever
 - **No blind edits** — styles, dates, merges, freeze panes, filters and widths are readable before writing.
 - **No unrecoverable mistakes** — automatic backups, `expectVersion` guards, atomic rename and a restore tool.
 
+## Native routing by default
+
+After installation there is no need to tell the model "only use this plugin" on every request. When the Host provides the skill and system prompt services, the plugin does two things:
+
+- Registers a runtime `office-xlsx` skill with the same name, shadowing the bundled `office-xlsx` skill. That bundled skill starts with "use `openpyxl` and `pandas` unless the user or AGENTS.md names another library" — the exact reason an explicit instruction used to be required. The existing `office` -> `office-xlsx` route now loads the native `xlsx_*` workflow instead.
+- Contributes a system-prompt section: whenever `xlsx_inspect` is visible in the step's tool set, the model is told to use the `xlsx_*` tools for `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xls` and `.ods` work, not Python or shell scripts, not the generic `office_render`/`office_convert`/`office_recalculate` tools for Excel, and not `load_workspace_dependencies` for an Excel task.
+
+An explicit user request for a Python workflow still wins. This is a prompt-level default, not tool-level isolation; disable the plugin if you want it gone. The plugin still loads its tools on a minimal Host without the skill or system prompt services. Validate an upgrade in a new session: an existing session's history may still contain the old bundled skill instructions.
+
 ## Tools
 
 | Tool | Purpose |
@@ -45,7 +54,7 @@ Supported formats: `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and `.xls`/`.ods` through
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers ten tools, the `/xlsx-rollback` command, and a Client tool-card view for every workbook tool.
+No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers ten tools, shadows the bundled `office-xlsx` skill and contributes an Excel default-routing prompt section when those Host services are available, and adds the `/xlsx-rollback` command plus a Client tool-card view for every workbook tool.
 
 ### From GitHub
 
@@ -213,6 +222,7 @@ Every write is checked against the session's DSH sandbox policy first: `read-onl
 
 ## Limits
 
+- **Default routing is prompt guidance, not hard isolation.** The skill and system prompt strongly steer the model to the `xlsx_*` tools, but it can still choose another path in unusual cases; if Python must be impossible, use a dedicated preset that removes the shell tools and restricts `load_workspace_dependencies`.
 - **Formulas do not carry cached values.** A written formula has no cached value; the workbook gets `fullCalcOnLoad="1"`, so Excel/WPS calculates on open. The built-in `xlsx_calc` tool and the `calculation` block of `xlsx_edit` evaluate a 56-function subset for an immediate sanity check; that engine is not a full Excel implementation, so Excel/WPS remains authoritative.
 - **Charts and pivot tables are preserved, not refreshed.** Inserting/deleting rows translates chart series and pivot-cache sources, but the pivot itself must be refreshed in Excel/WPS.
 - **Insert/delete rows and columns rewrite references.** Formulas, defined names, merges, filters, validations, hyperlinks, table ranges and chart series are translated or shrunk; what cannot be translated faithfully (an array formula that would be cut, pivot internals, image anchors) is reported or refused.
@@ -233,6 +243,7 @@ Every write is checked against the session's DSH sandbox policy first: `read-onl
 index.js                 plugin entry: apply(ctx), volatile Config schema
 client.js                Client tool cards: preview, diff highlight, backup timeline, restore
 src/tools.js             ten tool definitions, sandbox checks, audit, legacy bridge
+src/guidance.js          office-xlsx skill shadow and Excel default-routing prompt
 src/excel/zip.js         zero-dependency ZIP read/write (zlib + CRC32)
 src/excel/xml.js         small XML DOM that preserves unknown elements
 src/excel/workbook.js    package model: parts, rels, content types, sheets, styles
@@ -286,6 +297,7 @@ node test/evaluate.test.mjs
 node test/preview.test.mjs
 node test/png.test.mjs
 node test/tools.test.mjs
+node test/guidance.test.mjs
 node test/p2.test.mjs
 node test/client.test.mjs
 
