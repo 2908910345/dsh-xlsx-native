@@ -304,17 +304,18 @@ function formatToken(token, shifted) {
  * @param {string} text
  * @param {StructuralEdit} edit
  * @param {{sheetName: string, owned?: boolean}} options
- * @returns {{text: string, count: number}}
+ * @returns {{text: string, count: number, refErrors: number}}
  */
 export function rewriteStructuralReferences(text, edit, options) {
-  if (typeof text !== 'string' || text.length === 0) return { text, count: 0 }
+  if (typeof text !== 'string' || text.length === 0) return { text, count: 0, refErrors: 0 }
   const sheetName = String(options.sheetName ?? '')
-  if (sheetName === '') return { text, count: 0 }
+  if (sheetName === '') return { text, count: 0, refErrors: 0 }
   const owned = options.owned === true
   const lowerName = sheetName.toLowerCase()
   let output = ''
   let index = 0
   let count = 0
+  let refErrors = 0
   while (index < text.length) {
     const char = text[index]
     if (char === '"') {
@@ -355,6 +356,7 @@ export function rewriteStructuralReferences(text, edit, options) {
             r1: token.start.row, c1: token.start.col,
             r2: (token.end ?? token.start).row, c2: (token.end ?? token.start).col,
           }, edit)
+          if (shifted === null) refErrors++
           output += token.prefix + formatToken(token, shifted)
           count++
           index = end
@@ -368,7 +370,7 @@ export function rewriteStructuralReferences(text, edit, options) {
     output += char
     index++
   }
-  return { text: count === 0 ? text : output, count }
+  return { text: count === 0 ? text : output, count, refErrors }
 }
 
 /**

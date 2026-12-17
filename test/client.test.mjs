@@ -62,8 +62,8 @@ const ctx = {
 module.apply(ctx)
 
 const views = new Map(registered.filter(item => item?.options).map(item => [item.options.key, item.component]))
-assert.equal(views.size, 10)
-for (const key of ['xlsx_read', 'xlsx_inspect', 'xlsx_calc', 'xlsx_edit', 'xlsx_create', 'xlsx_batch', 'xlsx_backup', 'xlsx_audit', 'xlsx_visual', 'xlsx_convert']) {
+assert.equal(views.size, 13)
+for (const key of ['xlsx_read', 'xlsx_inspect', 'xlsx_calc', 'xlsx_edit', 'xlsx_create', 'xlsx_batch', 'xlsx_backup', 'xlsx_audit', 'xlsx_visual', 'xlsx_convert', 'xlsx_job', 'xlsx_export', 'xlsx_analyze']) {
   assert.ok(views.has(key), `missing view for ${key}`)
 }
 
@@ -102,6 +102,9 @@ const samples = {
   xlsx_audit: { entries: [{ ts: '2026-12-11T03:00:00.000Z', tool: 'xlsx_edit', path: '/work/a.xlsx', changes: { cells: 1 }, actor: { sessionId: 'session-1' } }], total: 1 },
   xlsx_visual: { ok: true, action: 'compare', file: { path: '/work/a.xlsx' }, view: { sheet: 'Sales', width: 8, height: 6 }, comparison: { identical: false, changedRatio: 0.05, changedPixels: 5 } },
   xlsx_convert: { ok: true, source: '/work/a.xls', output: '/work/a.xlsx', bytes: 2048 },
+  xlsx_job: { ok: true, accepted: true, job_id: 'job-1', status: 'running' },
+  xlsx_export: { ok: true, source: '/work/a.xlsx', output: '/work/a.pdf', format: 'pdf', bytes: 2048, overwrite: false, missingFonts: [] },
+  xlsx_analyze: { ok: true, file: { path: '/work/a.xlsx' }, summary: { formulaCells: 3, formulaConstants: 1, hardcodedOverrides: 1, layoutIssues: 2, printPages: 1, unsupportedFunctions: ['XLOOKUP'] } },
 }
 
 for (const [key, payload] of Object.entries(samples)) {

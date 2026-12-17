@@ -242,7 +242,7 @@ export class Styles {
     this.workbook = workbook
     this.partName = workbook.getStylesPartName()
     this.dirty = false
-    this.created = { fonts: 0, fills: 0, borders: 0, numFmts: 0, xfs: 0 }
+    this.created = { fonts: 0, fills: 0, borders: 0, numFmts: 0, xfs: 0, dxfs: 0 }
     this.cache = new Map()
     if (!workbook.hasPart(this.partName)) {
       this.createEmpty()
@@ -474,6 +474,56 @@ export class Styles {
     return result
   }
 
+  /**
+   * Resolve a style object to a differential format (dxf) used by conditional
+   * formatting. Only font emphasis/color and solid fill are represented, which
+   * covers the common "green when pass, red when fail" rules.
+   */
+  resolveDxf(input) {
+    const cacheKey = `dxf:${JSON.stringify(input)}`
+    const cached = this.cache.get(cacheKey)
+    if (cached !== undefined) return cached.index
+    const style = normalizeStyleInput(input)
+    const font = el('font')
+    if (style.bold === true) font.children.push(el('b'))
+    if (style.italic === true) font.children.push(el('i'))
+    if (style.strike === true) font.children.push(el('strike'))
+    if (style.underline !== undefined && style.underline !== false) {
+      font.children.push(el('u', style.underline === true ? {} : { val: style.underline }))
+    }
+    if (style.color !== undefined) font.children.push(colorElement(style.color))
+    const fillColor = style.bgColor ?? (typeof style.fill === 'string' && !['none', 'solid'].includes(style.fill) ? style.fill : undefined)
+    const children = []
+    if (font.children.length > 0) {
+      font.selfClosing = false
+      children.push(font)
+    }
+    if (fillColor !== undefined) {
+      children.push(el('fill', {}, [el('patternFill', { patternType: 'solid' }, [
+        paintElement('fgColor', fillColor),
+        paintElement('bgColor', fillColor),
+      ])]))
+    }
+    if (children.length === 0) {
+      fail('INVALID_STYLE', 'conditional format style needs at least a font effect/color or bgColor/fill')
+    }
+    const dxf = el('dxf', {}, children)
+    const serialized = serializeXml(dxf)
+    const existing = this.dxfs.findIndex(item => serializeXml(item) === serialized)
+    if (existing !== -1) {
+      this.cache.set(cacheKey, { index: existing })
+      return existing
+    }
+    this.dxfsElement.children.push(dxf)
+    this.dxfs.push(dxf)
+    this.created.dxfs++
+    this.updateCounts()
+    this.dirty = true
+    const index = this.dxfs.length - 1
+    this.cache.set(cacheKey, { index })
+    return index
+  }
+
   buildFont(baseFontId, style) {
     const base = this.fonts[baseFontId] ?? this.fonts[0]
     const font = cloneNode(base)
@@ -661,6 +711,7 @@ export class Styles {
     setCount(this.fillsElement, this.fills.length)
     setCount(this.bordersElement, this.borders.length)
     setCount(this.cellXfsElement, this.cellXfs.length)
+    setCount(this.dxfsElement, this.dxfs.length)
   }
 
   save() {
@@ -752,16 +803,39 @@ function xfSignature(xf) {
   ].join('|')
 }
 
+const STYLE_INPUT_KEYS = new Set([
+  'bold', 'b', 'italic', 'i', 'underline', 'u', 'strike',
+  'size', 'fontSize', 'font', 'fontName', 'color', 'fontColor',
+  'bgColor', 'fillColor', 'background', 'fill', 'border', 'borderColor',
+  'align', 'horizontal', 'valign', 'vertical', 'wrap', 'wrapText',
+  'indent', 'rotation', 'textRotation', 'shrink', 'shrinkToFit',
+  'numFmt', 'numberFormat', 'format', 'locked', 'hidden',
+])
+const FONT_OBJECT_KEYS = new Set([...STYLE_INPUT_KEYS].filter(key => key !== 'font').concat('name'))
+
 /** Normalize user style aliases into the canonical style fields. */
 export function normalizeStyleInput(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     fail('INVALID_STYLE', 'style must be an object such as {"bold":true,"bgColor":"#FFF2CC"}')
   }
   const raw = { ...input }
-  if (raw.font !== null && typeof raw.font === 'object' && !Array.isArray(raw.font)) {
-    if (raw.font.name !== undefined && raw.fontName === undefined) raw.fontName = raw.font.name
-    Object.assign(raw, raw.font)
-    delete raw.font
+  if (raw.font !== undefined && raw.font !== null) {
+    if (typeof raw.font === 'object' && !Array.isArray(raw.font)) {
+      for (const key of Object.keys(raw.font)) {
+        if (!FONT_OBJECT_KEYS.has(key)) fail('INVALID_STYLE', `unknown style field "font.${key}"`)
+      }
+      if (raw.font.name !== undefined && raw.fontName === undefined) raw.fontName = raw.font.name
+      Object.assign(raw, raw.font)
+      if (raw.font.name !== undefined) delete raw.name
+      delete raw.font
+    } else if (typeof raw.font !== 'string') {
+      fail('INVALID_STYLE', 'font must be a font name or an object such as {"name":"Arial","size":11,"bold":true}')
+    }
+  }
+  for (const key of Object.keys(raw)) {
+    if (!STYLE_INPUT_KEYS.has(key)) {
+      fail('INVALID_STYLE', `unknown style field "${key}"; supported fields are bold, italic, underline, strike, size, font, color, bgColor, fill, border, borderColor, align, valign, wrap, indent, rotation, shrink, numFmt, locked and hidden`)
+    }
   }
   const style = {}
   const assign = (key, value) => { if (value !== undefined) style[key] = value }

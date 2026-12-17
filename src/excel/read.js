@@ -7,8 +7,10 @@
  */
 
 import { fail } from './errors.js'
+import { evaluateWorkbook } from './evaluate.js'
 import { parseRange, clampRangeToCells, formatRange, rangeCellCount, rangesOverlap } from './refs.js'
 import { readComments, readConditionalFormats, readHyperlinks, readLayout, readMerged, readTables, readValidations, scanSheetCells, sheetMeta, usedRange } from './sheet.js'
+import { readPageSetup } from './page.js'
 import { cleanNumber, serialToIso } from './values.js'
 
 /**
@@ -53,6 +55,7 @@ export function inspectWorkbook(workbook, args, file) {
       images: sheets.reduce((total, sheet) => total + (sheet.images ?? 0), 0),
       tables: sheets.reduce((total, sheet) => total + (sheet.tables ?? 0), 0),
       comments: sheets.reduce((total, sheet) => total + (sheet.comments ?? 0), 0),
+      sparklines: sheets.reduce((total, sheet) => total + (sheet.sparklines ?? 0), 0),
       pivotTables: sheets.reduce((total, sheet) => total + (sheet.pivotTables ?? 0), 0),
       definedNames: workbook.getDefinedNames().length,
     }
@@ -227,6 +230,9 @@ export function readWorkbookRange(workbook, args, file) {
     const layout = readLayout(xml, range)
     if (Object.keys(layout).length > 0) result.layout = layout
   }
+  if (include.has('pageSetup')) {
+    result.pageSetup = readPageSetup(workbook, sheet)
+  }
   if (include.has('validation')) {
     const validations = readValidations(xml).filter(item => intersectsReference(item.ranges, range))
     if (validations.length > 0) result.validation = validations
@@ -249,6 +255,29 @@ export function readWorkbookRange(workbook, args, file) {
   if (include.has('conditionalFormats')) {
     const formats = readConditionalFormats(xml).filter(item => intersectsReference(item.ranges, range))
     if (formats.length > 0) result.conditionalFormats = formats
+  }
+  if (include.has('calculation')) {
+    const missing = []
+    for (const [reference, cell] of scan.cells) {
+      if (cell.formula === undefined || cell.formula === '') continue
+      if (cell.value === null || cell.value === undefined) missing.push(reference)
+    }
+    const evaluated = evaluateWorkbook(workbook, {
+      sheet: sheet.name,
+      range: formatRange(range.r1, range.c1, range.r2, range.c2),
+    })
+    result.formulaCache = {
+      checked: evaluated.checked,
+      missing,
+      stale: evaluated.mismatch.map(entry => ({
+        ref: entry.ref,
+        formula: entry.formula,
+        cached: entry.cached,
+        computed: entry.computed,
+      })),
+      unsupported: evaluated.unsupported,
+      truncated: evaluated.truncated,
+    }
   }
   if (Object.keys(styleDefs).length > 0 && args.styleDetail === 'full') {
     result.styleDetail = 'full'

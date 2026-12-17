@@ -24,13 +24,13 @@
  * external workbook references.
  */
 
-import { MAX_COLUMN, MAX_ROW, columnToIndex, formatCellRef, parseRange } from './refs.js'
+import { MAX_COLUMN, MAX_ROW, columnToIndex, formatCellRef, parseCellRef, parseRange } from './refs.js'
 import { scanSheetCells } from './sheet.js'
 import { cleanNumber, isIsoDateString, isoToSerial, serialToIso } from './values.js'
 
 const DEFAULT_MAX_CELLS = 200_000
 const DEFAULT_TOLERANCE = 1e-9
-const MAX_DEPTH = 64
+const MAX_DEPTH = 256
 const MAX_RANGE_CELLS = 1_000_000
 const MS_PER_DAY = 86_400_000
 
@@ -52,7 +52,18 @@ function errorValue(text) {
 
 /** @param {any} value */
 function isErrorValue(value) {
-  return value !== null && typeof value === 'object' && typeof value.error === 'string'
+  return value !== null && typeof value === 'object'
+    && (typeof value.error === 'string' || typeof value.uncomputed === 'string')
+}
+
+/** A value that could not be computed; dependents propagate it as unsupported. */
+function uncomputedValue(reason) {
+  return { uncomputed: reason }
+}
+
+/** @param {any} value */
+function isUncomputed(value) {
+  return value !== null && typeof value === 'object' && typeof value.uncomputed === 'string'
 }
 
 /** @param {any} value */
@@ -319,6 +330,9 @@ function isLetter(character) {
   return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z')
 }
 
+const NAME_START = /[\p{L}_\\]/u
+const NAME_PART = /[\p{L}\p{N}_.\\]/u
+
 /**
  * Tokenize a formula body. Produces literals, references with an optional sheet
  * prefix, defined names, function names and operators.
@@ -446,8 +460,8 @@ function tokenize(source) {
       continue
     }
 
-    if (character === '$' || isLetter(character) || character === '_' || character === '\\') {
-      const prefixed = /^([A-Za-z_\\][A-Za-z0-9_.\\]*)\s*!/u.exec(source.slice(index))
+    if (character === '$' || isLetter(character) || NAME_START.test(character)) {
+      const prefixed = /^([\p{L}_\\][\p{L}\p{N}_.\\]*)\s*!/u.exec(source.slice(index))
       if (prefixed !== null) {
         index += prefixed[0].length
         skipSpaces()
@@ -463,7 +477,7 @@ function tokenize(source) {
         tokens.push({ type: 'ref', ...reference })
         continue
       }
-      const identifier = /^[A-Za-z_\\][A-Za-z0-9_.\\]*/u.exec(source.slice(index))
+      const identifier = /^[\p{L}_\\][\p{L}\p{N}_.\\]*/u.exec(source.slice(index))
       if (identifier === null) throw new ParseError(`unexpected character "${character}"`)
       const name = identifier[0]
       index += name.length
@@ -682,7 +696,7 @@ class Evaluator {
     this.stack = []
     this.inProgress = new Map()
     this.circularKeys = new Set()
-    this.depthKeys = new Set()
+    this.depthReasons = new Map()
     this.parseFailureKeys = new Set()
     this.unknownFunctionKeys = new Map()
     this.evaluationErrors = new Map()
@@ -737,8 +751,9 @@ class Evaluator {
       return errorValue(ERR_REF)
     }
     if (this.stack.length >= MAX_DEPTH) {
-      this.depthKeys.add(key)
-      return errorValue(ERR_NUM)
+      const reason = `evaluation depth exceeded (${MAX_DEPTH})`
+      this.depthReasons.set(key, reason)
+      return uncomputedValue(reason)
     }
 
     this.inProgress.set(key, this.stack.length)
@@ -746,7 +761,7 @@ class Evaluator {
     let value
     try {
       const ast = this.parseFormula(formula)
-      value = this.evaluate(ast, { sheet, names: new Set() })
+      value = this.evaluate(ast, { sheet, names: new Set(), cell: parseCellRef(reference) })
     } catch (error) {
       if (error instanceof ParseError) {
         this.parseFailureKeys.add(key)
@@ -759,6 +774,7 @@ class Evaluator {
       this.inProgress.delete(key)
     }
 
+    if (isUncomputed(value)) this.depthReasons.set(key, value.uncomputed)
     if (value instanceof RangeValue) value = this.toScalar(value)
     if (isBlank(value)) value = null
     this.values.set(key, value)
@@ -840,7 +856,7 @@ class Evaluator {
     const text = String(entry.text ?? '').trim()
     if (text === '') return errorValue(ERR_NAME)
     try {
-      return this.evaluate(this.parseFormula(text), { sheet: target, names })
+      return this.evaluate(this.parseFormula(text), { sheet: target, names, cell: context.cell })
     } catch (error) {
       return error instanceof ParseError ? errorValue(ERR_NAME) : errorValue(ERR_VALUE)
     }
@@ -1099,8 +1115,8 @@ class Evaluator {
       result.unsupported.push({ sheet: sheet.name, ref: cell.ref, formula: formulaText, reason: 'circular reference' })
       return
     }
-    if (this.depthKeys.has(key)) {
-      result.unsupported.push({ sheet: sheet.name, ref: cell.ref, formula: formulaText, reason: 'evaluation depth exceeded' })
+    if (this.depthReasons.has(key)) {
+      result.unsupported.push({ sheet: sheet.name, ref: cell.ref, formula: formulaText, reason: this.depthReasons.get(key) })
       return
     }
     if (this.unknownFunctionKeys.has(key)) {
@@ -1135,6 +1151,7 @@ class Evaluator {
 
 /** Normalize an evaluated value for the JSON-safe result shape. */
 function toJsonValue(value) {
+  if (isUncomputed(value)) return null
   if (value instanceof RangeValue) return null
   if (isErrorValue(value)) return { error: value.error }
   if (isBlank(value)) return null
@@ -1482,6 +1499,7 @@ function fnIf(engine, args, context) {
 function fnIfError(engine, args, context) {
   if (args.length === 0) return errorValue(ERR_VALUE)
   const value = engine.scalarArgument(args[0], context)
+  if (isUncomputed(value)) return value
   if (!isErrorValue(value)) return value
   return args[1] === undefined ? null : engine.scalarArgument(args[1], context)
 }
@@ -1489,6 +1507,7 @@ function fnIfError(engine, args, context) {
 function fnIfNa(engine, args, context) {
   if (args.length === 0) return errorValue(ERR_VALUE)
   const value = engine.scalarArgument(args[0], context)
+  if (isUncomputed(value)) return value
   if (!isErrorValue(value) || value.error !== ERR_NA) return value
   return args[1] === undefined ? null : engine.scalarArgument(args[1], context)
 }
@@ -1562,7 +1581,7 @@ function fnVlookup(engine, args, context) {
   if (isErrorValue(table)) return table
   const columnIndex = engine.integerArgument(args[2], context, 0)
   if (isErrorValue(columnIndex)) return columnIndex
-  let approximate = false
+  let approximate = true
   if (args[3] !== undefined) {
     const mode = engine.scalarArgument(args[3], context)
     if (isErrorValue(mode)) return mode
@@ -1601,7 +1620,7 @@ function fnHlookup(engine, args, context) {
   if (isErrorValue(table)) return table
   const rowIndex = engine.integerArgument(args[2], context, 0)
   if (isErrorValue(rowIndex)) return rowIndex
-  let approximate = false
+  let approximate = true
   if (args[3] !== undefined) {
     const mode = engine.scalarArgument(args[3], context)
     if (isErrorValue(mode)) return mode
@@ -1685,6 +1704,86 @@ function fnMatch(engine, args, context) {
   }
   if (matchType === 0) return exact === -1 ? errorValue(ERR_NA) : exact
   return approximate === -1 ? errorValue(ERR_NA) : approximate
+}
+
+/* --- reference metadata (ROW / ROWS / COLUMN / COLUMNS) --------- */
+
+/* --- reference metadata (ROW / ROWS / COLUMN / COLUMNS) --------- */
+
+/**
+ * Resolve an argument that must denote a reference to its rectangle. Single-cell
+ * references evaluate to scalars in the evaluator, so the AST is inspected
+ * before falling back to evaluation (defined names, range-returning names).
+ */
+function referenceRectOf(engine, node, context) {
+  if (node === undefined) return null
+  if (node.type === 'ref') {
+    const sheet = node.sheet === undefined ? context.sheet : engine.findSheet(node.sheet)
+    if (sheet === undefined) return errorValue(ERR_REF)
+    return { r1: node.r1, c1: node.c1, r2: node.r2, c2: node.c2 }
+  }
+  if (node.type === 'name') {
+    const folded = node.name.toLowerCase()
+    if (context.names.has(folded)) return errorValue(ERR_REF)
+    const entry = engine.resolveDefinedName(node.name, context.sheet.index)
+    if (entry === undefined) return errorValue(ERR_NAME)
+    const target = entry.localSheetId === undefined ? context.sheet : engine.workbook.sheets[entry.localSheetId]
+    if (target === undefined || target.kind !== 'worksheet') return errorValue(ERR_REF)
+    const names = new Set(context.names)
+    names.add(folded)
+    const text = String(entry.text ?? '').trim()
+    if (text !== '') {
+      try {
+        const ast = engine.parseFormula(text)
+        if (ast.type === 'ref' || ast.type === 'name') {
+          const resolved = referenceRectOf(engine, ast, { sheet: target, names, cell: context.cell })
+          if (!isErrorValue(resolved)) return resolved
+        }
+      } catch {
+        // Fall through to ordinary evaluation below.
+      }
+    }
+  }
+  const value = engine.evaluate(node, context)
+  if (isErrorValue(value)) return value
+  if (value instanceof RangeValue) return { r1: value.r1, c1: value.c1, r2: value.r2, c2: value.c2 }
+  return errorValue(ERR_VALUE)
+}
+
+function fnRow(engine, args, context) {
+  if (args.length === 0) {
+    if (context.cell === undefined) return errorValue(ERR_VALUE)
+    return context.cell.row
+  }
+  const rect = referenceRectOf(engine, args[0], context)
+  if (rect === null) return errorValue(ERR_VALUE)
+  if (isErrorValue(rect)) return rect
+  return rect.r1
+}
+
+function fnColumn(engine, args, context) {
+  if (args.length === 0) {
+    if (context.cell === undefined) return errorValue(ERR_VALUE)
+    return context.cell.col
+  }
+  const rect = referenceRectOf(engine, args[0], context)
+  if (rect === null) return errorValue(ERR_VALUE)
+  if (isErrorValue(rect)) return rect
+  return rect.c1
+}
+
+function fnRows(engine, args, context) {
+  if (args.length === 0) return errorValue(ERR_VALUE)
+  const range = engine.argumentRange(args[0], context)
+  if (isErrorValue(range)) return range
+  return range.r2 - range.r1 + 1
+}
+
+function fnColumns(engine, args, context) {
+  if (args.length === 0) return errorValue(ERR_VALUE)
+  const range = engine.argumentRange(args[0], context)
+  if (isErrorValue(range)) return range
+  return range.c2 - range.c1 + 1
 }
 
 /* --- text ------------------------------------------------------- */
@@ -1984,6 +2083,45 @@ function fnSumIfs(engine, args, context) {
   return total
 }
 
+/* --- array arithmetic ------------------------------------------- */
+
+function fnSumProduct(engine, args, context) {
+  if (args.length === 0) return errorValue(ERR_VALUE)
+  const arrays = []
+  let rows
+  let columns
+  for (const node of args) {
+    const range = engine.argumentRange(node, context)
+    if (isErrorValue(range)) return range
+    const rect = engine.effectiveRect(range)
+    const rangeRows = rect.r2 - rect.r1 + 1
+    const rangeColumns = rect.c2 - rect.c1 + 1
+    if (rows === undefined) {
+      rows = rangeRows
+      columns = rangeColumns
+    } else if (rangeRows !== rows || rangeColumns !== columns) {
+      return errorValue(ERR_VALUE)
+    }
+    arrays.push({ range, rect })
+  }
+
+  let total = 0
+  for (let rowOffset = 0; rowOffset < rows; rowOffset++) {
+    for (let columnOffset = 0; columnOffset < columns; columnOffset++) {
+      let product = 1
+      for (const { range, rect } of arrays) {
+        const value = engine.cellAt(range, rect, rowOffset, columnOffset)
+        if (isErrorValue(value)) return value
+        if (typeof value === 'number') product *= value
+        else product = 0
+      }
+      total += product
+      if (!Number.isFinite(total)) return errorValue(ERR_NUM)
+    }
+  }
+  return total
+}
+
 /* --- information ------------------------------------------------ */
 
 function fnIsBlank(engine, args, context) {
@@ -2003,11 +2141,13 @@ function fnIsText(engine, args, context) {
 }
 
 function fnIsError(engine, args, context) {
-  return isErrorValue(engine.scalarArgument(args[0], context))
+  const value = engine.scalarArgument(args[0], context)
+  return isUncomputed(value) ? value : isErrorValue(value)
 }
 
 function fnIsNa(engine, args, context) {
   const value = engine.scalarArgument(args[0], context)
+  if (isUncomputed(value)) return value
   return isErrorValue(value) && value.error === ERR_NA
 }
 
@@ -2049,6 +2189,101 @@ function fnMonth(engine, args, context) {
 function fnDay(engine, args, context) {
   const parts = dateComponent(engine, args, context)
   return isErrorValue(parts) ? parts : parts.day
+}
+
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+/** Shift a {year, month} pair by whole months; null when outside Excel's range. */
+function shiftYearMonth(parts, months) {
+  const total = parts.year * 12 + (parts.month - 1) + months
+  if (!Number.isFinite(total)) return null
+  const year = Math.floor(total / 12)
+  if (!Number.isSafeInteger(year) || year < 1900 || year > 9999) return null
+  return { year, month: total - year * 12 + 1 }
+}
+
+function dateSerialFromParts(engine, year, month, day) {
+  if (!Number.isInteger(year) || year < 1900 || year > 9999) return errorValue(ERR_NUM)
+  if (!Number.isInteger(month) || month < 1 || month > 12) return errorValue(ERR_NUM)
+  if (!Number.isInteger(day) || day < 1 || day > daysInMonth(year, month)) return errorValue(ERR_NUM)
+  const milliseconds = Date.UTC(year, month - 1, day)
+  if (!Number.isFinite(milliseconds)) return errorValue(ERR_NUM)
+  const serial = serialFromUtc(milliseconds, engine.workbook.date1904)
+  if (!Number.isFinite(serial) || serial < 0) return errorValue(ERR_NUM)
+  return serial
+}
+
+function fnEdate(engine, args, context) {
+  if (args.length < 2) return errorValue(ERR_VALUE)
+  const start = datePartsOf(engine.scalarArgument(args[0], context), engine.workbook.date1904)
+  if (isErrorValue(start)) return start
+  const months = engine.integerArgument(args[1], context, 0)
+  if (isErrorValue(months)) return months
+  const target = shiftYearMonth(start, months)
+  if (target === null) return errorValue(ERR_NUM)
+  const day = Math.min(start.day, daysInMonth(target.year, target.month))
+  return dateSerialFromParts(engine, target.year, target.month, day)
+}
+
+function fnEomonth(engine, args, context) {
+  if (args.length < 2) return errorValue(ERR_VALUE)
+  const start = datePartsOf(engine.scalarArgument(args[0], context), engine.workbook.date1904)
+  if (isErrorValue(start)) return start
+  const months = engine.integerArgument(args[1], context, 0)
+  if (isErrorValue(months)) return months
+  const target = shiftYearMonth(start, months)
+  if (target === null) return errorValue(ERR_NUM)
+  return dateSerialFromParts(engine, target.year, target.month, daysInMonth(target.year, target.month))
+}
+
+function fnDatedif(engine, args, context) {
+  if (args.length < 3) return errorValue(ERR_VALUE)
+  const date1904 = engine.workbook.date1904
+  const start = datePartsOf(engine.scalarArgument(args[0], context), date1904)
+  if (isErrorValue(start)) return start
+  const end = datePartsOf(engine.scalarArgument(args[1], context), date1904)
+  if (isErrorValue(end)) return end
+  const unitValue = engine.scalarArgument(args[2], context)
+  if (isErrorValue(unitValue)) return unitValue
+  const unit = coerceText(unitValue).toUpperCase()
+
+  const startSerial = serialFromUtc(Date.UTC(start.year, start.month - 1, start.day), date1904)
+  const endSerial = serialFromUtc(Date.UTC(end.year, end.month - 1, end.day), date1904)
+  if (endSerial < startSerial) return errorValue(ERR_NUM)
+
+  let years = end.year - start.year
+  let months = end.month - start.month
+  let days = end.day - start.day
+  if (days < 0) {
+    months -= 1
+    const previousYear = end.month === 1 ? end.year - 1 : end.year
+    const previousMonth = end.month === 1 ? 12 : end.month - 1
+    days += daysInMonth(previousYear, previousMonth)
+  }
+  if (months < 0) {
+    years -= 1
+    months += 12
+  }
+
+  switch (unit) {
+    case 'Y': return years
+    case 'M': return years * 12 + months
+    case 'D': return Math.round(endSerial - startSerial)
+    case 'MD': return days
+    case 'YM': return months
+    case 'YD': {
+      let anniversary = Date.UTC(end.year, start.month - 1, start.day)
+      let anniversarySerial = serialFromUtc(anniversary, date1904)
+      if (anniversarySerial > endSerial) {
+        anniversary = Date.UTC(end.year - 1, start.month - 1, start.day)
+        anniversarySerial = serialFromUtc(anniversary, date1904)
+      }
+      return Math.round(endSerial - anniversarySerial)
+    }
+    default: return errorValue(ERR_NUM)
+  }
 }
 
 /* --- TEXT formatting -------------------------------------------- */
@@ -2153,6 +2388,7 @@ function formatSerialDate(serial, format, date1904) {
 
 const FUNCTIONS = new Map([
   ['SUM', fnSum],
+  ['SUMPRODUCT', fnSumProduct],
   ['AVERAGE', fnAverage],
   ['MIN', fnMin],
   ['MAX', fnMax],
@@ -2179,6 +2415,10 @@ const FUNCTIONS = new Map([
   ['HLOOKUP', fnHlookup],
   ['INDEX', fnIndex],
   ['MATCH', fnMatch],
+  ['ROW', fnRow],
+  ['ROWS', fnRows],
+  ['COLUMN', fnColumn],
+  ['COLUMNS', fnColumns],
   ['CONCATENATE', fnConcatenate],
   ['CONCAT', fnConcat],
   ['TEXTJOIN', fnTextJoin],
@@ -2208,6 +2448,9 @@ const FUNCTIONS = new Map([
   ['YEAR', fnYear],
   ['MONTH', fnMonth],
   ['DAY', fnDay],
+  ['EDATE', fnEdate],
+  ['EOMONTH', fnEomonth],
+  ['DATEDIF', fnDatedif],
 ])
 
 /* ------------------------------------------------------------------ */
@@ -2236,4 +2479,23 @@ const FUNCTIONS = new Map([
 export function evaluateWorkbook(workbook, options = {}) {
   const evaluator = new Evaluator(workbook, options ?? {})
   return evaluator.run()
+}
+
+/**
+ * Parse a formula body into the evaluator's AST. Exposed for static analysis
+ * (dependency and hard-coded-constant audits) so those tools use the same
+ * tokenizer/parser as the calculator.
+ * @param {string} source
+ */
+export function parseFormulaAst(source) {
+  try {
+    return parseFormula(source)
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : String(error), { cause: error })
+  }
+}
+
+/** Names of the functions the built-in evaluator understands. */
+export function supportedFunctions() {
+  return [...FUNCTIONS.keys()]
 }

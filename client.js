@@ -513,6 +513,66 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function JobView(props) {
+      const { payload, raw, isError } = parsePayload(props)
+      const path = payload?.path ?? payload?.file?.path ?? argsOf(props).path
+      if (!payload || isError || payload.ok === false) return h(ErrorOrRaw, { payload, raw, path, props })
+      const status = payload.status ?? 'done'
+      return h(Card, {
+        title: 'Excel · job',
+        pathLabel: path ? pathLabelOf(path) : null,
+        path,
+        openFile: props.openFile,
+        summary: h('span', { style: { display: 'inline-flex', gap: 4, flexWrap: 'wrap' } },
+          Chip({ children: status, color: status === 'running' ? COLORS.warn : COLORS.ok }),
+          payload.job_id ? Chip({ children: String(payload.job_id) }) : null,
+          payload.changes?.cells !== undefined ? Chip({ children: `${payload.changes.cells} ${L.cells}` }) : null,
+          payload.idempotentReplay ? Chip({ children: 'replay', color: COLORS.muted }) : null,
+        ),
+      }, payload.note ? h('div', { style: { marginTop: 6, fontSize: 11, color: COLORS.muted } }, payload.note) : null)
+    }
+
+    function ExportView(props) {
+      const { payload, raw, isError } = parsePayload(props)
+      const path = payload?.output ?? argsOf(props).path
+      if (!payload || isError || payload.ok === false) return h(ErrorOrRaw, { payload, raw, path, props })
+      return h(Card, {
+        title: 'Excel · export',
+        pathLabel: pathLabelOf(path),
+        path,
+        openFile: props.openFile,
+        summary: h('span', { style: { display: 'inline-flex', gap: 4, flexWrap: 'wrap' } },
+          Chip({ children: String(payload.format ?? 'pdf').toUpperCase() }),
+          Chip({ children: `${Math.round((payload.bytes ?? 0) / 1024)} KB` }),
+          payload.overwrite ? Chip({ children: 'replaced', color: COLORS.warn }) : null,
+          payload.missingFonts?.length ? Chip({ children: `${payload.missingFonts.length} missing font(s)`, color: COLORS.warn }) : null,
+        ),
+      }, h('div', { style: { fontSize: 11, color: COLORS.muted, marginTop: 4 } }, payload.source ?? ''))
+    }
+
+    function AnalyzeView(props) {
+      const { payload, raw, isError } = parsePayload(props)
+      const path = payload?.file?.path ?? argsOf(props).path
+      if (!payload || isError || payload.ok === false) return h(ErrorOrRaw, { payload, raw, path, props })
+      const summary = payload.summary ?? {}
+      return h(Card, {
+        title: 'Excel · analyze',
+        pathLabel: path ? pathLabelOf(path) : null,
+        path,
+        openFile: props.openFile,
+        summary: h('span', { style: { display: 'inline-flex', gap: 4, flexWrap: 'wrap' } },
+          Chip({ children: `${summary.formulaCells ?? 0} formula(s)` }),
+          (summary.formulaConstants ?? 0) > 0 ? Chip({ children: `${summary.formulaConstants} constant formula(s)`, color: COLORS.warn }) : null,
+          (summary.hardcodedOverrides ?? 0) > 0 ? Chip({ children: `${summary.hardcodedOverrides} override(s)`, color: COLORS.warn }) : null,
+          (summary.layoutIssues ?? 0) > 0 ? Chip({ children: `${summary.layoutIssues} layout issue(s)`, color: COLORS.warn }) : null,
+          summary.printPages !== undefined ? Chip({ children: `${summary.printPages} page(s)` }) : null,
+        ),
+      }, Array.isArray(summary.unsupportedFunctions) && summary.unsupportedFunctions.length > 0
+        ? h('div', { style: { marginTop: 6, fontSize: 11, color: COLORS.warn } },
+          `unsupported: ${summary.unsupportedFunctions.join(', ')}`)
+        : null)
+    }
+
     function ErrorOrRaw({ payload, raw, path, props }) {
       const error = payload?.error
       return h(Card, {
@@ -560,6 +620,9 @@ window.__ModuleLoader__.load({
       xlsx_audit: AuditView,
       xlsx_visual: VisualView,
       xlsx_convert: ConvertView,
+      xlsx_job: JobView,
+      xlsx_export: ExportView,
+      xlsx_analyze: AnalyzeView,
     }
 
     return {

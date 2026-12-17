@@ -132,7 +132,9 @@ export async function performCreate(request) {
       fail('INVALID_OPERATION', 'sheets cannot be combined with an existing workbook or template; use a sheet operation instead')
     }
     const featuresBefore = workbook.featureCounts()
-    const applied = applyOperations(workbook, operations, { recalc: request.recalc !== false })
+    const applied = operations.length === 0
+      ? { changes: [], warnings: [], formulasWritten: 0, stylesCreated: { xfs: 0 }, structural: 0 }
+      : applyOperations(workbook, operations, { recalc: request.recalc !== false })
     const saved = workbook.save()
     validatePackage(saved.buffer, applied.changes.map(change => change.partName))
 

@@ -519,6 +519,7 @@ export function sheetMeta(workbook, sheet) {
     defaultRowHeight: layout.defaultRowHeight,
     defaultColWidth: layout.defaultColWidth,
     protected: new RegExp(`<${NAME}sheetProtection\\b`, 'u').test(xml),
+    sparklines: countMatches(xml, new RegExp(`<${NAME}sparkline\\b`, 'gu')),
   }
 }
 
@@ -565,9 +566,11 @@ export class SheetIndex {
     this.cells = new Map()
     this.sheetData = ensureSheetData(root)
     let lastRow = 0
+    let highestRow = 0
     for (const element of children(this.sheetData, 'row')) {
       const rowNumber = Number(attr(element, 'r') ?? ++lastRow)
       lastRow = rowNumber
+      if (rowNumber > highestRow) highestRow = rowNumber
       this.rows.set(rowNumber, element)
       let lastColumn = 0
       for (const cellElement of children(element, 'c')) {
@@ -583,12 +586,23 @@ export class SheetIndex {
         this.cells.set(formatCellRef(rowNumber, column), cellElement)
       }
     }
+    this.highestRow = highestRow
   }
 
   ensureRow(rowNumber) {
     let row = this.rows.get(rowNumber)
     if (row !== undefined) return row
     row = el('row', { r: String(rowNumber) })
+    if (rowNumber > this.highestRow) {
+      // Rows are normally appended in increasing order; appending directly
+      // keeps a row-by-row fill linear instead of scanning every existing row
+      // for each new one.
+      this.sheetData.children.push(row)
+      this.sheetData.selfClosing = false
+      this.rows.set(rowNumber, row)
+      this.highestRow = rowNumber
+      return row
+    }
     let insertAt = this.sheetData.children.length
     for (let index = 0; index < this.sheetData.children.length; index++) {
       const node = this.sheetData.children[index]
@@ -599,6 +613,7 @@ export class SheetIndex {
     this.sheetData.children.splice(insertAt, 0, row)
     this.sheetData.selfClosing = false
     this.rows.set(rowNumber, row)
+    if (rowNumber > this.highestRow) this.highestRow = rowNumber
     return row
   }
 
@@ -722,6 +737,49 @@ export function setCellContent(cell, options) {
     return
   }
   fail('INVALID_VALUE', `unsupported cell value type "${typeof value}"`)
+}
+
+/**
+ * Attach a cached formula result to a formula cell. The cell keeps its `<f>`
+ * element and only gains the `<v>` Excel would show before recalculating.
+ * Returns false when the cell is not a formula cell or the value cannot be
+ * represented as an OOXML cache.
+ */
+export function setCellCachedValue(cell, value) {
+  if (cell === undefined) return false
+  const formula = child(cell, 'f')
+  if (formula === undefined) return false
+  const existing = child(cell, 'v')
+  if (existing !== undefined) removeChild(cell, existing)
+  if (value === null || value === undefined) {
+    removeAttr(cell, 't')
+    return true
+  }
+  const cache = el('v')
+  let type
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return false
+    cache.children.push(text(String(value)))
+  } else if (typeof value === 'boolean') {
+    type = 'b'
+    cache.children.push(text(value ? '1' : '0'))
+  } else if (typeof value === 'string') {
+    type = 'str'
+    cache.children.push(text(sanitizeString(value)))
+  } else if (typeof value === 'object' && typeof value.error === 'string') {
+    type = 'e'
+    cache.children.push(text(value.error))
+  } else {
+    return false
+  }
+  if (type === undefined) removeAttr(cell, 't')
+  else setAttr(cell, 't', type)
+  cache.selfClosing = false
+  const position = cell.children.indexOf(formula)
+  if (position === -1) return false
+  cell.children.splice(position + 1, 0, cache)
+  cell.selfClosing = false
+  return true
 }
 
 /** Set or clear a cell's style index. */

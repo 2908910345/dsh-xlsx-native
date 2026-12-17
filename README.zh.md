@@ -1,6 +1,6 @@
 # dsh-xlsx-native
 
-给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：十个工具完成"看懂、读取、编辑、批量、审计、视觉校验、回滚"。
+给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：十三个工具完成"看懂、读取、编辑、批量、后台任务、审计、视觉校验、PDF 导出、静态分析、回滚"。
 
 [English](README.md)
 
@@ -29,15 +29,18 @@
 
 | 工具 | 作用 |
 |---|---|
-| `xlsx_inspect` | 工作簿总览：工作表与可见性、已用区域、表格、图表、图片、批注、数据验证、条件格式、定义名称、样式库、警告、版本令牌。只读。 |
-| `xlsx_read` | 读取指定区域：二维值、稀疏公式、去重样式、日期类型、合并、布局（冻结/筛选/行高/列宽），可选验证、批注、超链接、表格、条件格式。只读。 |
+| `xlsx_inspect` | 工作簿总览：工作表与可见性、已用区域、表格、图表、图片、批注、迷你图、数据验证、条件格式、定义名称、样式库、警告、版本令牌。只读。 |
+| `xlsx_read` | 读取指定区域：二维值、稀疏公式、去重样式、日期类型、合并、布局（冻结/筛选/行高/列宽），可选验证、批注、超链接、表格、条件格式和页面设置（打印设置、页边距、页眉页脚、打印区域/标题、手动分页符）。只读。 |
 | `xlsx_create` | 新建 `.xlsx`：空白工作簿、多工作表，或字节级复制模板；可在同一次调用里写表头、公式、样式、列宽、冻结、筛选、表格与定义名称。 |
-| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、插入/删除行列、追加行、排序、去重、查找替换、冻结、筛选、布局、工作表增删改移复制、定义名称。 |
-| `xlsx_calc` | 用内置引擎计算工作簿中的公式（SUM/AVERAGE/IF/VLOOKUP/COUNTIF 等 56 个函数），把结果与文件里的缓存值对比，返回 `calculated`、`mismatch`、`unsupported`。只读。 |
+| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、插入/删除行列、追加行、排序、去重、查找替换、冻结、筛选、布局、工作表增删改移复制、定义名称、数据验证、条件格式、保护、超链接、批注、页面设置、图表和迷你图。 |
+| `xlsx_job` | 查询/等待超过等待阈值后转入后台的 `xlsx_edit`/`xlsx_batch` 任务，返回最终版本号与变更摘要；`waitMs` 可等待任务完成。 |
+| `xlsx_calc` | 计算工作簿中的公式并与文件里的缓存值对比，返回 `calculated`、`mismatch`、`unsupported`。`engine: "builtin"` 使用进程内公式引擎（含 ROW/ROWS/COLUMN/COLUMNS、EDATE/EOMONTH/DATEDIF、SUMPRODUCT）；`engine: "office"` 把内存副本交给 Host 的 LibreOffice 引擎重算，可覆盖内置引擎不支持的公式。只读。 |
 | `xlsx_backup` | 列出自动备份，或恢复指定备份（恢复前会再备份当前文件）。Client 卡片提供一键回滚（走 `/xlsx-rollback` 命令）。 |
 | `xlsx_batch` | 一次调用对多个工作簿应用同一组操作，或逐文件操作；每个文件独立事务，支持 `continueOnError` 与 `dryRun`，返回逐文件结果。 |
-| `xlsx_visual` | 通过 Host 的 Office 引擎把工作表/区域渲染成 PNG，并与基线比较：`render`、`capture`、`compare`，返回变化像素比例和差异区域。 |
+| `xlsx_visual` | 通过 Host 的 Office 引擎把工作表/区域渲染成 PNG，并与基线比较：`render`、`capture`、`compare`，返回变化像素比例和差异区域。结果附带原生版式检测（`###`、截断、溢出、换行裁切、列宽不足、打印分页估算）；`page`/`pages` 可把打印页分别渲染为 PNG。 |
 | `xlsx_audit` | 读取 `.dsh-xlsx/audit.jsonl`：谁在何时改了哪个文件、哪些单元格、用哪个备份恢复该版本。 |
+| `xlsx_export` | 通过 Host 的 Office 引擎把工作簿导出为 PDF（原子写入、PDF 头校验、覆盖前备份、审计记录、`expectVersion` 守卫）；源文件不变。 |
+| `xlsx_analyze` | 不依赖 Office 的只读静态审计：公式依赖与定义名称、不支持的函数、外部引用、公式内数字常量和被公式包围的硬编码覆盖、版式诊断与预计打印分页。 |
 | `xlsx_convert` | 通过 Host 的 Office 引擎把 `.xls`/`.ods` 转成真正的 `.xlsx`（源文件不变）。 |
 
 支持 `.xlsx`、`.xlsm`、`.xltx`、`.xltm`；`.xls`/`.ods` 通过 Host 的 Office 引擎读取、计算和转换（编辑结果另存为 `.xlsx`）。`.xlsb`、加密工作簿和数字签名工作簿会被拒绝，并给出下一步建议。
@@ -54,7 +57,7 @@
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十个工具，在 Host 提供相关服务时覆盖内置 `office-xlsx` skill 并写入一条 Excel 默认路由提示词，同时注册 `/xlsx-rollback` 命令和每个工具对应的 Client 卡片视图。
+无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十三个工具，在 Host 提供相关服务时覆盖内置 `office-xlsx` skill 并写入一条 Excel 默认路由提示词，同时注册 `/xlsx-rollback` 命令和每个工具对应的 Client 卡片视图。
 
 ### 从 GitHub
 
@@ -81,6 +84,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
     backupMaxAgeDays: 14
     audit: true              # 写入 <工作区>/.dsh-xlsx/audit.jsonl
     visualMode: compare      # off | compare | capture，每次编辑后
+    jobWaitMs: 15000         # 等待超过该毫秒数就返回 job_id，转后台任务
     locale: auto             # auto | en | zh
 ```
 
@@ -115,6 +119,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 - `types`：标记 `date` / `error`，避免日期和文本混淆
 - `styleDefs` + `cellStyles`：去重样式，只引用非默认样式
 - `merged`、`layout` 以及按 `include` 返回的附加信息
+- `formulaCache`（`include: ["calculation"]`）：公式单元格中缓存值缺失、与内置引擎不一致或无法计算的清单
 
 日期按单元格数字格式和工作簿的 1900/1904 日期系统输出 ISO 字符串。超过 `maxCells` 时返回 `truncated: true` 和 `nextRange`。
 
@@ -165,14 +170,23 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 | `insertRows` / `deleteRows` | `sheet?`、`rows` | 插入/删除行，例如 `"3"`、`"5:7"`。公式、合并、筛选、验证、超链接、定义名称、表格、图表系列会同步平移/收缩；数组公式被切开时拒绝。 |
 | `insertColumns` / `deleteColumns` | `sheet?`、`columns` | 插入/删除列，例如 `"B"`、`"C:D"`。列宽/隐藏列、表格列、定义名称一并调整。 |
 | `append` | `sheet?`、`values`、`formulas?`、`styles?`、`style?`、`table?` | 在真实末行之后追加行；`table` 为表名或 `true` 时扩展表格范围；自动继承上方行的样式，并扩展自动筛选。 |
+| `fillDown` / `fillRight` | `sheet?`、`range` | 把区域首行（或首列）的值、公式和样式向下（或向右）填充；公式按相对 A1 引用平移。 |
 | `sort` | `sheet?`、`range`、`keys`、`hasHeader?` | 多键排序；`keys` 为 `{column: "B", order: "desc"}` 数组，列可用字母或区域内 1 基序号；公式随行平移。 |
 | `dedupe` | `sheet?`、`range`、`keys?`、`hasHeader?`、`keep?` | 按列去重并删除重复行（`keep` 默认 `first`），下方行随之上移。 |
 | `replace` | `sheet?`、`range?`、`find`、`replace`、`target?`、`matchCase?`、`regex?`、`wholeCell?` | 默认在整表的值与公式中查找替换；`target` 可限定 `values`/`formulas`。 |
 | `freeze` | `sheet?`、`cell` | `B2` 冻结一行一列；省略 `cell` 取消冻结。 |
-| `autofilter` | `sheet?`、`range` | 省略 `range` 取消筛选。 |
+| `autofilter` | `sheet?`、`range`、`remove?` | 省略 `range` 或传 `remove:true` 取消筛选。 |
 | `layout` | `sheet?`、`defaultRowHeight?`、`defaultColWidth?`、`showGridLines?`、`tabColor?` | `tabColor: "none"` 清除。 |
 | `sheet` | `action`、`name?`、`newName?`、`index?` | `add`、`rename`、`delete`、`move`、`duplicate`。除 `add` 外 `name` 是现有表名；`add` 时 `name` 是新表名。 |
 | `defineName` | `name`、`refersTo`、`localSheet?` | 新增或更新定义名称。 |
+| `dataValidation` | `sheet?`、`range`、`type`、`list?`、`formula1?`、`formula2?`、`operator?`、`allowBlank?`、`promptTitle?`、`prompt?`、`errorTitle?`、`error?`、`errorStyle?` | 原生数据验证：下拉列表（`type:"list"` + `list` 选项数组或 `formula1` 区域/公式）、数值/日期/文本长度/自定义校验，支持输入提示与错误警告。 |
+| `conditionalFormat` | `sheet?`、`range`、`type`、`formula1?`、`formula2?`、`operator?`、`style?`、`colors?`、`color?`、`iconSet?`、`priority?`、`stopIfTrue?` | 原生条件格式：`expression` 公式规则、`cellIs` 比较规则（需 `style`）、`colorScale`、`dataBar`、`iconSet`。 |
+| `protect` | `sheet?`、`enabled?`、`password?`、`allow?` | 添加/移除工作表保护；`allow` 列出保留的权限（默认允许选择、排序、筛选）。配合单元格样式 `locked:false` 解锁输入区。 |
+| `hyperlink` | `sheet?`、`ref`、`url?`、`location?`、`display?`、`tooltip?` | 写入超链接：`location` 为工作簿内跳转目标（如 `"'目录'!A1"`），`url` 为外部链接；每个单元格一个链接。 |
+| `comment` | `sheet?`、`commentCells?`、`ref?`、`text?`、`author?`、`remove?` | 写入或删除旧式单元格批注（`xl/commentsN.xml` + VML 绘图 + `<legacyDrawing>` 关系）。`commentCells` 为 `[{ref, text, author?, remove?}]`；也可单条 `ref` + `text`/`remove`。删除全部批注会清理 comments/VML 部件。 |
+| `pageSetup` | `sheet?`、`orientation?`、`paperSize?`、`scale?`、`fitToPage?`、`fitToWidth?`、`fitToHeight?`、`pageOrder?`、`firstPageNumber?`、`useFirstPageNumber?`、`margins?`、`header?`、`footer?`、`centerHorizontally?`、`centerVertically?`、`gridLines?`、`blackAndWhite?`、`draft?`、`printArea?`、`printTitlesRows?`、`printTitlesColumns?` | 页面设置、页边距、打印选项与 Excel 页眉页脚代码（`&L/&C/&R/&P/&N/&D`）。打印区域/重复标题写入工作表级 `_xlnm.Print_Area` / `_xlnm.Print_Titles` 定义名称，传 `""` 清除。缩放与适应页面互斥。 |
+| `chart` | `sheet?`、`chartType`、`series`、`categories?`、`title?`、`anchor?`、`width?`、`height?` | 在目标工作表创建柱形、条形、折线、面积或饼图，并写入数据缓存使其无需重算即可显示。`series` 为 `[{name?, values, categories?}]`；值和分类必须是单行或单列区域（可带表名前缀）。复用并保留已有绘图；饼图只能有一个系列。 |
+| `sparkline` | `sheet?`、`cell`、`dataRange`、`type?`、标记/颜色等参数 | 在单个单元格创建折线/柱形/盈亏迷你图，数据来自单行或单列区域；支持标记、最高/最低/负值/首尾点、坐标轴、隐藏数据及颜色。保留已有 `extLst` 扩展；覆盖同一单元格时移除旧迷你图。 |
 
 样式字段（均可选）：`bold`、`italic`、`underline`、`strike`、`size`、`font`、`color`、`bgColor`、`fill`、`border`、`borderColor`、`align`、`valign`、`wrap`、`indent`、`rotation`、`shrink`、`numFmt`、`locked`、`hidden`。
 
@@ -192,7 +206,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 8. 重新打开写入后的文件并再次校验；任一步失败则恢复原字节；
 9. 把这次变更追加到 `<工作区>/.dsh-xlsx/audit.jsonl`（操作者、路径、前后版本、变更单元格、备份 id 和恢复调用）。
 
-测试会逐字节比较未修改的 ZIP 部件。图表、图片、透视缓存、表格定义、批注、VML 绘图和 `vbaProject.bin` 从不重建。
+测试会逐字节比较未修改的 ZIP 部件。与本次编辑无关时，图表、图片、透视缓存、表格定义和 `vbaProject.bin` 从不重建；`comment` 编辑只重写该工作表的批注部件与 VML 批注框（其它 VML 形状保留），`chart` 编辑向已有绘图追加而不是重建。
 
 ### 结构化错误与沙箱
 
@@ -212,6 +226,8 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 - `compare`：返回 `identical`、`changedPixels`、`changedRatio`、变化区域包围盒与最多 20 个合并区域，并写出红色叠加的差异图；传 `expected: "reference.png"` 可与显式期望图比较，而不是与基线比较；
 - `render`：只出图，不改基线。
 
+每次视觉结果还附带该工作表的 `layout` 版式诊断（数值 `###` 溢出、文本截断/溢出、换行裁切、列宽不足和打印分页估算）；传 `layout: false` 可跳过。传 `page`（从 1 开始）或 `pages: true`（配合 `maxPages`）会把打印页分别渲染成 PNG；分页预览模式不读写基线。
+
 `xlsx_edit` 在真正写入后也会自动做一次（默认 `visualMode: compare`）：第一次编辑保存基线，后续编辑报告视觉结果是否变化。Office 引擎不可用或渲染失败只会附加 `visual: { skipped, reason }`，不会让编辑失败。
 
 ### 批量与审计
@@ -221,25 +237,28 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 ## 限制
 
 - **默认路由是提示词偏好，不是硬隔离**：skill 和 system prompt 会强烈引导模型走 `xlsx_*`，但模型仍可能在不常见的情况下选择其他路径；如果要求“绝不可能用 Python”，需要在专用 preset 中移除 shell 工具并限制 `load_workspace_dependencies`。
-- **公式不落缓存值**：写入的公式没有缓存值；工作簿会设置 `fullCalcOnLoad="1"`，由 Excel/WPS 打开时重算。内置的 `xlsx_calc` 与 `xlsx_edit` 的 `calculation` 结果用 56 个常用函数的子集即时求值，用于"改完先看对不对"；它不覆盖所有 Excel 函数，最终结果仍以 Excel/WPS 为准。
-- **图表/透视表只保留不刷新**：若依赖被改数据，请在 Excel/WPS 中刷新；插删行列会平移图表系列与透视缓存源，但透视表本身需要刷新。
+- **公式缓存与计算引擎**：默认写入的公式没有缓存值，工作簿会设置 `fullCalcOnLoad="1"` 由 Excel/WPS 打开时重算；传 `xlsx_edit(calculate:true)`（或 `calculateAll:true` / `recalculateSheets` 处理全簿或指定表）会把内置引擎能算出的结果写回公式缓存值，`calculation.sheets` 给出逐表 checked/cached/skipped/failed（无法计算的公式在 `calculation.unsupported` 中说明）。`xlsx_edit` 结果包含 `applied` 与 `executedOperations`，可选 `formulaLint` / `sampleCheck` / `dependencyCheck` 提供兼容性、抽样试算和依赖检查；`xlsx_calc(persist:true)` 可在带备份/审计的情况下写回缓存，并用 `filter` / `maxEntries` 控制返回，用 `background`/`waitMs` 转为后台任务。`xlsx_read` 的 `include: ["calculation"]` 返回 `formulaCache`，列出缓存缺失、与引擎结果不一致和无法计算的公式。内置的 `xlsx_calc` 与 `xlsx_edit` 的 `calculation` 结果用常用函数子集（含 ROW/ROWS/COLUMN/COLUMNS、EDATE/EOMONTH/DATEDIF、SUMPRODUCT）求值，用于"改完先看对不对"；它不覆盖所有 Excel 函数，最终结果仍以 Excel/WPS 为准。工具输出会统一清洗 `-0` 与非有限数值，保证结果可无损序列化。
+- **图表/透视表只保留不刷新**：已有图表与绘图按字节保留（新建图表作为新部件追加到工作表绘图）；插删行列会平移图表系列与透视缓存源，但新写入的数据仍需在 Excel/WPS 打开时刷新图表。
 - **插入/删除行列会改写引用**：公式、定义名称、合并、筛选、验证、超链接、表格范围与图表系列同步平移/收缩；做不到的（数组公式被切开、数据透视表内部字段、图片锚点）会给出明确警告或拒绝。
-- **不编辑图表、透视表、切片器、VBA**：这些部件只透传。
+- **图表与迷你图为新增写入；数据透视表、切片器、图片和 VBA 不可编辑**：其他操作从不重建已有图表/绘图。可创建的图表类型为柱形、条形、折线、面积和饼图（不支持散点、3D、组合图和次坐标轴）；迷你图写入工作表的 Excel 2009 扩展命名空间 `extLst`。
+- **批注是旧式 Note**：`comment` 写入经典 `xl/commentsN.xml` 与 VML 批注框（Excel/WPS 的"批注/注释"）；现代线程批注（threaded comments）作为包部件保留但不编辑。
+- **版式诊断和打印分页是估算**：`xlsx_visual`（支持 `hideFilterButtons` 隐藏筛选按钮、`scale` 缩放、`fitToWidth` 按页宽自适应）与 `xlsx_analyze` 根据列宽、行高、纸张、页边距、适应页面和手动分页符估算显示宽度（中日韩/全角字符按两列宽计）、`###` 数值溢出、文本截断/溢出、换行裁切、列宽不足和分页边界。它们是确定性的无字体度量启发式，不是像素级引擎；需要精确版式时以 Office 渲染的 PNG 或 PDF 为准。
+- **PDF 导出和 LibreOffice 重算依赖 Host Office 引擎**：`xlsx_export` 走 `officeKit.convert`（没有时回退 `convertTo`），写入前校验返回的 `%PDF-` 头；`xlsx_calc(engine:"office")` 调用 `officeKit.recalculate` 并返回临时工作簿里的缓存结果，传 `persist:true` 可写回。没有引擎时两者都返回结构化 `OFFICE_UNAVAILABLE`；未成功 persist 时不写任何文件。
 - **工作表改名会改写引用**：公式、条件格式与数据验证公式、内部超链接、定义名称、图表系列、透视缓存源与表格公式都会指向新名称，并返回改写了多少处；仅大小写变化的改名不改写文本，因为 Excel 引用不区分大小写。
 - **合并单元格只接受写入左上角锚点**：写入其它成员会"保存成功但永远不显示"，因此直接拒绝，并在提示里给出锚点地址。
 - **共享公式已处理**：读取时把依赖单元格还原为平移后的公式；编辑其中任一单元格会把整个共享组展开为普通公式，其余单元格继续可用。数组公式/数据表公式覆盖的单元格拒绝单格编辑。
 - **没有实际变化的编辑不写盘**：重复设置相同的冻结、筛选、列宽、样式或值会返回 `unchanged: true`，文件字节不变，`version` 令牌也不会变。
 - **旧格式走 Office 引擎**：`.xls`/`.ods` 先由 Host 的 `officeKit` 服务转成 `.xlsx` 再交给 OOXML 引擎；转换可能规范化公式、图表和格式，而且本插件不写 BIFF——编辑 `.xls` 会另存同名 `.xlsx`（可用 `saveAs` 指定路径），源文件保持不动。`.xlsb` 仍不支持；加密和签名工作簿需先解锁或另存副本。
-- **视觉基线按工作簿/工作表/区域/DPI 区分**：改 DPI 或区域会生成独立基线；删除 `.dsh-xlsx/visual` 里的条目会在下次 compare 时重新采集。渲染受 Host Office 引擎限制（2400 万像素、32 MiB PNG），且永远不会阻塞编辑。
+- **视觉基线按工作簿/工作表/区域/DPI 区分**：改 DPI 或区域会生成独立基线；删除 `.dsh-xlsx/visual` 里的条目会在下次 compare 时重新采集。渲染受 Host Office 引擎限制（单张最多 1600 万像素、32 MiB PNG），且永远不会阻塞编辑。
 - **严格 OOXML** 可读，新增工作表使用严格关系类型；但结构编辑仍可能不被所有编辑器接受，会返回警告。
-- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次 `set` 块 200 000 单元格、单次样式/清除块 20 000 单元格、行布局操作 50 000 行；超过内存保护阈值会拒绝而不是半途修改。
+- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次 `set` 块 200 000 单元格、行布局操作 50 000 行；不再有单次 200 个 operations 的限制，样式/清除区域与 `cells` 数组也不再有 20 000 单元格上限（在内存中完整处理）。可用 `row.heights` / `column.widths` 映射与 `style.ranges` 做紧凑多区域批量设置，用 `autoFitColumns` 一键应用推荐列宽。
 
 ## 工作原理
 
 ```
 index.js                 插件入口 apply(ctx)、volatile Config
 client.js                Client 卡片：表格预览、diff 高亮、备份时间线、一键回滚
-src/tools.js             十个工具定义、沙箱检查、审计、旧格式桥接
+src/tools.js             十三个工具定义、沙箱检查、审计、旧格式桥接
 src/guidance.js          覆盖 office-xlsx skill 与 Excel 默认路由提示词
 src/excel/zip.js         零依赖 ZIP 读写（zlib + CRC32）
 src/excel/xml.js         保留未知元素的轻量 XML DOM
@@ -251,9 +270,14 @@ src/excel/shift.js       插删行列时的引用平移（公式/定义名称/�
 src/excel/structure.js   行列结构编辑与部件级引用修补
 src/excel/tables.js      表格（ListObject）读写
 src/excel/create.js      新建工作簿 / 模板复制
-src/excel/evaluate.js    公式求值引擎（56 个函数）
+src/excel/evaluate.js    公式求值引擎（60+ 个函数）
 src/excel/read.js        xlsx_inspect / xlsx_read 输出
 src/excel/edit.js        操作、事务、校验、追加/排序/去重/替换
+src/excel/page.js        页面设置、打印区域/标题与分页估算
+src/excel/comments.js    旧式批注 + VML 批注框
+src/excel/charts.js      图表部件与迷你图扩展写入
+src/excel/layout.js      原生版式诊断
+src/excel/analyze.js     公式依赖/硬编码静态审计
 src/excel/backup.js      备份列表/创建/恢复
 src/excel/fsutil.js      原子写、版本哈希、按文件串行
 src/excel/office.js      Host officeKit 桥接（.xls/.ods 与渲染）
@@ -287,10 +311,15 @@ node test/transform.test.mjs
 node test/create.test.mjs
 node test/evaluate.test.mjs
 node test/preview.test.mjs
+node test/audit-fixes.test.mjs
+node test/jobs.test.mjs
+node test/native-features.test.mjs
 node test/png.test.mjs
 node test/tools.test.mjs
 node test/guidance.test.mjs
 node test/p2.test.mjs
+node test/p2-content.test.mjs
+node test/p2-review.test.mjs
 node test/client.test.mjs
 node test/macro.test.mjs
 node test/xlsxwriter.test.mjs

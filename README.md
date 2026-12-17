@@ -1,6 +1,6 @@
 # dsh-xlsx-native
 
-Native Excel read/edit tools for **DeepSeek Harness**. Stop writing a Python script every time the model needs to look at a spreadsheet: inspect, read and edit `.xlsx` / `.xlsm` workbooks with ten tools, without rebuilding the file.
+Native Excel read/edit tools for **DeepSeek Harness**. Stop writing a Python script every time the model needs to look at a spreadsheet: inspect, read and edit `.xlsx` / `.xlsm` workbooks with thirteen tools, without rebuilding the file.
 
 [中文说明](README.zh.md)
 
@@ -29,15 +29,18 @@ An explicit user request for a Python workflow still wins. This is a prompt-leve
 
 | Tool | Purpose |
 |---|---|
-| `xlsx_inspect` | Workbook overview: sheets and visibility, used ranges, tables, charts, images, comments, validations, conditional formats, defined names, style palette, warnings, version token. Read-only. |
-| `xlsx_read` | Read one range: 2D values, sparse formulas, deduplicated styles, date typing, merges, layout (freeze/filter/row heights/column widths), optionally validation, comments, hyperlinks, tables and conditional formats. Read-only. |
+| `xlsx_inspect` | Workbook overview: sheets and visibility, used ranges, tables, charts, images, comments, sparklines, validations, conditional formats, defined names, style palette, warnings, version token. Read-only. |
+| `xlsx_read` | Read one range: 2D values, sparse formulas, deduplicated styles, date typing, merges, layout (freeze/filter/row heights/column widths), optionally validation, comments, hyperlinks, tables, conditional formats and page setup (print settings, margins, headers/footers, print area/titles, manual breaks). Read-only. |
 | `xlsx_create` | Create a new `.xlsx`: blank workbook, multiple sheets, or a byte-identical template copy; optionally populate headers, formulas, styles, widths, freeze, filter, tables and defined names in the same call. |
-| `xlsx_edit` | Apply a batch of operations in one transaction: values, formulas, styles, clears, merges, columns, rows, insert/delete rows and columns, append, sort, dedupe, find/replace, freeze, auto filter, layout, worksheet add/rename/delete/move/duplicate, defined names. |
-| `xlsx_calc` | Evaluate the workbook's formulas with the built-in engine (SUM/AVERAGE/IF/VLOOKUP/COUNTIF and 52 more) and compare them with the cached values: `calculated`, `mismatch`, `unsupported`. Read-only. |
+| `xlsx_edit` | Apply a batch of operations in one transaction: values, formulas, styles, clears, merges, columns, rows, insert/delete rows and columns, append, sort, dedupe, find/replace, freeze, auto filter, layout, worksheet add/rename/delete/move/duplicate, defined names, data validation, conditional formatting, protection, hyperlinks, comments, page setup, charts and sparklines. |
+| `xlsx_job` | Poll or wait for a background `xlsx_edit`/`xlsx_batch` job that exceeded its wait threshold; returns the final version and change summary. |
+| `xlsx_calc` | Evaluate the workbook's formulas and compare them with the cached values: `calculated`, `mismatch`, `unsupported`. `engine: "builtin"` uses the in-process formula engine (including ROW/ROWS/COLUMN/COLUMNS, EDATE/EOMONTH/DATEDIF and SUMPRODUCT); `engine: "office"` recalculates an in-memory copy with the Host LibreOffice engine, covering formulas beyond that subset. Read-only. |
 | `xlsx_backup` | List automatic backups for a workbook or restore one (the current file is backed up again before restoring). The Client card offers a one-click restore through the `/xlsx-rollback` command. |
 | `xlsx_batch` | Apply one operation list to many workbooks, or per-file lists, each in its own atomic transaction; per-file results, `continueOnError`, `dryRun`. |
-| `xlsx_visual` | Render a sheet/range to PNG through the Host Office engine and compare it with a stored baseline: `render`, `capture`, `compare` with changed-pixel ratio and diff regions. |
+| `xlsx_visual` | Render a sheet/range to PNG through the Host Office engine and compare it with a stored baseline: `render`, `capture`, `compare` with changed-pixel ratio and diff regions. Every result carries native layout diagnostics (`###`, truncation, overflow, wrap clipping, narrow columns, print-page estimate); `page`/`pages` render printed pages separately as PNGs. |
 | `xlsx_audit` | Read `.dsh-xlsx/audit.jsonl`: who changed which file, when, which cells, and which backup restores that version. |
+| `xlsx_export` | Export a workbook to PDF through the Host Office engine (atomic write, PDF-header validation, overwrite protection with backup, audit entry, `expectVersion` guard). Source untouched. |
+| `xlsx_analyze` | Static read-only audit without Office: formula dependencies and defined names, unsupported functions, external references, hard-coded numeric literals and raw constant overrides, layout diagnostics and an estimated print plan. |
 | `xlsx_convert` | Convert `.xls` / `.ods` to a real `.xlsx` package through the Host Office engine (source untouched). |
 
 Supported formats: `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and `.xls`/`.ods` through the Host Office engine (read, calculate, convert; edits are saved as `.xlsx`). `.xlsb`, encrypted workbooks and digitally signed workbooks are refused with a concrete next step.
@@ -54,7 +57,7 @@ Supported formats: `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and `.xls`/`.ods` through
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers ten tools, shadows the bundled `office-xlsx` skill and contributes an Excel default-routing prompt section when those Host services are available, and adds the `/xlsx-rollback` command plus a Client tool-card view for every workbook tool.
+No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers thirteen tools, shadows the bundled `office-xlsx` skill and contributes an Excel default-routing prompt section when those Host services are available, and adds the `/xlsx-rollback` command plus a Client tool-card view for every workbook tool.
 
 ### From GitHub
 
@@ -81,6 +84,7 @@ Every field is editable at **Settings → Plugins → XLSX Native** (they are de
     backupMaxAgeDays: 14
     audit: true              # append to <workspace>/.dsh-xlsx/audit.jsonl
     visualMode: compare      # off | compare | capture, after each edit
+    jobWaitMs: 15000         # return a job_id after this many milliseconds in the background
     locale: auto             # auto | en | zh
 ```
 
@@ -167,14 +171,23 @@ The edit returns:
 | `insertRows` / `deleteRows` | `sheet?`, `rows` | Insert or delete rows, e.g. `"3"` or `"5:7"`. Formulas, merges, filters, validations, hyperlinks, defined names, tables and chart series are translated; cutting an array formula is refused. |
 | `insertColumns` / `deleteColumns` | `sheet?`, `columns` | Insert or delete columns, e.g. `"B"` or `"C:D"`. Column widths, table columns and defined names follow. |
 | `append` | `sheet?`, `values`, `formulas?`, `styles?`, `style?`, `table?` | Append after the real last row; `table` (name or `true`) extends the table range; styles are inherited from the row above and the auto filter grows. |
+| `fillDown` / `fillRight` | `sheet?`, `range` | Copy the first row (or first column) of the range down (or right), translating relative A1 references in formulas and copying styles. |
 | `sort` | `sheet?`, `range`, `keys`, `hasHeader?` | Multi-key sort; `keys` is `[{column: "B", order: "desc"}]`, column as a letter or 1-based offset in range; formulas move with translated references. |
 | `dedupe` | `sheet?`, `range`, `keys?`, `hasHeader?`, `keep?` | Remove duplicate rows by key columns (`keep` defaults to `first`); rows below shift up. |
 | `replace` | `sheet?`, `range?`, `find`, `replace`, `target?`, `matchCase?`, `regex?`, `wholeCell?` | Find/replace in values and formulas across the sheet by default; `target` narrows to `values`/`formulas`. |
 | `freeze` | `sheet?`, `cell` | `B2` freezes one row and one column; omit `cell` to unfreeze. |
-| `autofilter` | `sheet?`, `range` | Omit `range` to clear. |
+| `autofilter` | `sheet?`, `range`, `remove?` | Omit `range` or pass `remove:true` to clear the filter. |
 | `layout` | `sheet?`, `defaultRowHeight?`, `defaultColWidth?`, `showGridLines?`, `tabColor?` | `tabColor: "none"` clears. |
 | `sheet` | `action`, `name?`, `newName?`, `index?` | `add`, `rename`, `delete`, `move`, `duplicate`. `name` is the existing sheet for all but `add`, where it is the new name. |
 | `defineName` | `name`, `refersTo`, `localSheet?` | Creates or updates a defined name. |
+| `dataValidation` | `sheet?`, `range`, `type`, `list?`, `formula1?`, `formula2?`, `operator?`, `allowBlank?`, `promptTitle?`, `prompt?`, `errorTitle?`, `error?`, `errorStyle?` | Native data validation: dropdown lists (`type:"list"` with a `list` option array or a range/formula in `formula1`), whole/decimal/date/time/textLength/custom checks, input prompts and error alerts. |
+| `conditionalFormat` | `sheet?`, `range`, `type`, `formula1?`, `formula2?`, `operator?`, `style?`, `colors?`, `color?`, `iconSet?`, `priority?`, `stopIfTrue?` | Native conditional formatting: `expression` formula rules, `cellIs` comparisons (requires `style`), `colorScale`, `dataBar` and `iconSet`. |
+| `protect` | `sheet?`, `enabled?`, `password?`, `allow?` | Add or remove worksheet protection; `allow` lists permissions left open (selection, sorting and filtering by default). Unlock input cells with style `locked:false`. |
+| `hyperlink` | `sheet?`, `ref`, `url?`, `location?`, `display?`, `tooltip?` | Write a hyperlink: `location` for in-workbook navigation (e.g. `"'Contents'!A1"`), `url` for an external link; one link per cell. |
+| `comment` | `sheet?`, `commentCells?`, `ref?`, `text?`, `author?`, `remove?` | Write or remove legacy cell notes (stored in `xl/commentsN.xml` plus a VML drawing and `<legacyDrawing>` relationship). `commentCells` is `[{ref, text, author?, remove?}]`; a single `ref` plus `text`/`remove` also works. Removing every note cleans up the comments/VML parts. |
+| `pageSetup` | `sheet?`, `orientation?`, `paperSize?`, `scale?`, `fitToPage?`, `fitToWidth?`, `fitToHeight?`, `pageOrder?`, `firstPageNumber?`, `useFirstPageNumber?`, `margins?`, `header?`, `footer?`, `centerHorizontally?`, `centerVertically?`, `gridLines?`, `blackAndWhite?`, `draft?`, `printArea?`, `printTitlesRows?`, `printTitlesColumns?` | Page setup, margins, print options and Excel header/footer codes (`&L/&C/&R/&P/&N/&D`). Print area and print titles are sheet-local `_xlnm.Print_Area` / `_xlnm.Print_Titles` defined names; pass `""` to clear. Scale and fit-to-page are mutually exclusive. |
+| `chart` | `sheet?`, `chartType`, `series`, `categories?`, `title?`, `anchor?`, `width?`, `height?` | Create a column, bar, line, area or pie chart on the target worksheet, with a data cache so it displays without recalculation. `series` is `[{name?, values, categories?}]`; values/categories are single-row or single-column ranges (sheet-qualified allowed). Existing drawings are reused and preserved; pie takes exactly one series. |
+| `sparkline` | `sheet?`, `cell`, `dataRange`, `type?`, flags and colors | Create a line/column/winLoss sparkline at one cell from a single-row/column range; supports markers, high/low/negative/first/last points, axis display, hidden data and color options. Existing `extLst` extensions are preserved; replacing a sparkline at the same cell removes the previous one. |
 
 Style fields (all optional): `bold`, `italic`, `underline`, `strike`, `size`, `font`, `color`, `bgColor`, `fill`, `border`, `borderColor`, `align`, `valign`, `wrap`, `indent`, `rotation`, `shrink`, `numFmt`, `locked`, `hidden`.
 
@@ -194,7 +207,7 @@ For every edit the plugin:
 8. Reopens the committed file and verifies the cells again; on any failure it restores the original bytes.
 9. Appends the change to `<workspace>/.dsh-xlsx/audit.jsonl` (actor, path, versions, changed cells, backup id and the exact restore call).
 
-Untouched ZIP parts are compared byte-for-byte in the test suite. Charts, images, pivot caches, table definitions, comments, VML drawings and `vbaProject.bin` are never rebuilt.
+Untouched ZIP parts are compared byte-for-byte in the test suite. Charts, images, pivot caches, table definitions and `vbaProject.bin` are never rebuilt by unrelated edits; a `comment` edit rewrites only that sheet's comments part and its VML note shapes (other VML shapes survive), and a `chart` edit appends to the existing drawing rather than rebuilding it.
 
 ### Structured errors and sandbox
 
@@ -214,6 +227,8 @@ Every write is checked against the session's DSH sandbox policy first: `read-onl
 - `compare` — report `identical`, `changedPixels`, `changedRatio`, the changed bounding box and up to 20 merged regions, and write a red-overlay diff PNG. Pass `expected: "reference.png"` to compare with an author-supplied expected image instead of the stored baseline.
 - `render` — image only, no baseline change.
 
+Every visual result also carries `layout` diagnostics for the sheet (numeric `###` overflow, truncated/overflowing text, wrapped-text clipping, narrow columns and the print-pagination estimate); pass `layout: false` to skip. Pass `page` (1-based) or `pages: true` (with optional `maxPages`) to render printed pages separately as PNGs; this paginated preview mode does not read or write baselines.
+
 `xlsx_edit` also does this automatically after a committed write (`visualMode: compare` by default): the first edit captures a baseline, later edits report whether the visual result changed. A missing Office engine or a failed render only adds a `visual: { skipped, reason }` note; it never fails the edit.
 
 ### Batch and audit
@@ -223,18 +238,21 @@ Every write is checked against the session's DSH sandbox policy first: `read-onl
 ## Limits
 
 - **Default routing is prompt guidance, not hard isolation.** The skill and system prompt strongly steer the model to the `xlsx_*` tools, but it can still choose another path in unusual cases; if Python must be impossible, use a dedicated preset that removes the shell tools and restricts `load_workspace_dependencies`.
-- **Formulas do not carry cached values.** A written formula has no cached value; the workbook gets `fullCalcOnLoad="1"`, so Excel/WPS calculates on open. The built-in `xlsx_calc` tool and the `calculation` block of `xlsx_edit` evaluate a 56-function subset for an immediate sanity check; that engine is not a full Excel implementation, so Excel/WPS remains authoritative.
-- **Charts and pivot tables are preserved, not refreshed.** Inserting/deleting rows translates chart series and pivot-cache sources, but the pivot itself must be refreshed in Excel/WPS.
+- **Formula caches and the calculation engine.** By default a written formula has no cached value and the workbook gets `fullCalcOnLoad="1"`, so Excel/WPS calculates on open. Pass `xlsx_edit(calculate:true)` (or `calculateAll:true` / `recalculateSheets` for the whole workbook or named sheets) to write the built-in engine's results back as cached values; `calculation.sheets` reports per-sheet checked/cached/skipped/failed counts (cells it cannot evaluate are listed in `calculation.unsupported`). `xlsx_edit` results carry `applied` and `executedOperations`, and optional `formulaLint` / `sampleCheck` / `dependencyCheck` flags add compatibility, sampled recalculation and dependency reports. `xlsx_calc(persist:true)` writes caches back with backup/audit, supports `filter` / `maxEntries`, and runs as a job with `background`/`waitMs`. `xlsx_read` with `include: ["calculation"]` returns `formulaCache` with formulas whose cache is missing, stale or unsupported. The built-in `xlsx_calc` tool and the `calculation` block of `xlsx_edit` evaluate a common-function subset (including ROW/ROWS/COLUMN/COLUMNS, EDATE/EOMONTH/DATEDIF and SUMPRODUCT) for an immediate sanity check; that engine is not a full Excel implementation, so Excel/WPS remains authoritative. Tool outputs normalize `-0` and non-finite numbers so results stay lossless JSON.
+- **Charts and pivot tables are preserved, not refreshed.** Existing charts and drawings are preserved byte for byte (new charts are created as new parts and appended to the worksheet drawing); inserting/deleting rows translates chart series and pivot-cache sources, but newly created/edited data is not re-rendered by Excel until the workbook is opened.
 - **Insert/delete rows and columns rewrite references.** Formulas, defined names, merges, filters, validations, hyperlinks, table ranges and chart series are translated or shrunk; what cannot be translated faithfully (an array formula that would be cut, pivot internals, image anchors) is reported or refused.
-- **No chart/pivot/slicer/VBA editing.** Those parts are passthrough-only.
+- **New charts and sparklines are additive; pivot tables, slicers, images and VBA are not editable.** Existing charts/drawings are never rebuilt when other operations run. Created chart families are column, bar, line, area and pie (no scatter, 3D, combo or secondary-axis charts). Sparklines are written into the worksheet `extLst` using the Excel 2009 extension namespace.
+- **Comments are legacy notes.** `comment` writes classic `xl/commentsN.xml` comments with a VML note shape (what Excel/WPS shows as Notes). Modern threaded comments are preserved as package parts but not edited.
+- **Layout diagnostics and print pagination are estimates.** `xlsx_visual` (with `hideFilterButtons`, `scale` and `fitToWidth` options for clean, readable renders) and `xlsx_analyze` estimate display widths (CJK/full-width characters count as two columns), `###` numeric overflow, truncation/overflow, wrapped-line clipping, narrow columns and page boundaries from column widths, row heights, paper size, margins, fit-to-page and manual page breaks. They are deterministic and dependency-free, not a font-metrics engine; use the Office-rendered PNG or PDF when exact layout matters.
+- **PDF export and LibreOffice recalculation need the Host Office engine.** `xlsx_export` converts through `officeKit.convert` (or `convertTo` as a fallback) and validates the returned `%PDF-` header before writing; `xlsx_calc(engine:"office")` calls `officeKit.recalculate` and returns the engine's cached results from a temporary workbook; pass `persist:true` to write those results back. Without the engine both return the structured `OFFICE_UNAVAILABLE` error; nothing is written unless `persist:true` succeeds.
 - **Renaming a worksheet rewrites its references.** Formulas, conditional-formatting and validation formulas, internal hyperlinks, defined names, chart series, pivot-cache sources and table formulas are repointed; a warning reports how many references changed. A case-only rename leaves the text alone because Excel references are case-insensitive.
 - **Merged ranges only accept writes on their anchor (top-left) cell.** A write to any other member would be saved but never displayed, so it is refused with the anchor reference in the hint.
 - **Shared formulas are handled.** Reading resolves dependent cells to their translated formula. Editing one member expands the whole shared group into ordinary formulas so the remaining cells keep working. Cells covered by an array or data-table formula are refused for single-cell edits.
 - **Edits that change nothing are not written.** Re-applying the same freeze, filter, width, style or value returns `unchanged: true`, leaves the file bytes identical, and does not rotate the `version` token.
 - **Legacy formats go through the Office engine.** `.xls` and `.ods` are converted to `.xlsx` by the Host `officeKit` service before the OOXML engine sees them; the conversion may normalize formulas, charts and formatting, and the plugin never writes BIFF — editing a `.xls` saves a sibling `.xlsx` (`saveAs` overrides the path) and leaves the source untouched. `.xlsb` is still unsupported, and encrypted or digitally signed workbooks need to be unlocked or copied first.
-- **Visual baselines are per workbook/sheet/range/dpi.** Changing the DPI or range creates a separate baseline; deleting an entry in `.dsh-xlsx/visual` recaptures on the next compare. Rendering uses the Host Office engine's limits (24 M pixels, 32 MiB PNG) and never blocks an edit.
+- **Visual baselines are per workbook/sheet/range/dpi.** Changing the DPI or range creates a separate baseline; deleting an entry in `.dsh-xlsx/visual` recaptures on the next compare. Rendering uses the Host Office engine's limits (at most 16 M pixels per image, 32 MiB PNG) and never blocks an edit.
 - **Strict Open XML** files are read and use strict relationship types for newly added sheets, but structural edits may not be accepted by every editor; a warning is returned.
-- Default size limits: 64 MiB per workbook, 96 MiB per sheet part, 200 000 cells per `set` block, 20 000 cells per style/clear block, 50 000 rows per row-layout operation.
+- Default size limits: 64 MiB per workbook, 96 MiB per sheet part, 200 000 cells per `set` block, 50 000 rows per row-layout operation. There is no 200-operation cap, and style/clear ranges and `cells` arrays are processed in full (no 20 000-cell cap); use `row.heights` / `column.widths` maps and `style.ranges` for compact multi-range batches, and `autoFitColumns` to apply recommended column widths.
 - A workbook with a huge worksheet XML that exceeds the memory guard is refused rather than half-edited.
 
 ## How it works
@@ -242,7 +260,7 @@ Every write is checked against the session's DSH sandbox policy first: `read-onl
 ```
 index.js                 plugin entry: apply(ctx), volatile Config schema
 client.js                Client tool cards: preview, diff highlight, backup timeline, restore
-src/tools.js             ten tool definitions, sandbox checks, audit, legacy bridge
+src/tools.js             thirteen tool definitions, sandbox checks, audit, legacy bridge
 src/guidance.js          office-xlsx skill shadow and Excel default-routing prompt
 src/excel/zip.js         zero-dependency ZIP read/write (zlib + CRC32)
 src/excel/xml.js         small XML DOM that preserves unknown elements
@@ -254,9 +272,14 @@ src/excel/shift.js       reference translation for insert/delete
 src/excel/structure.js   row/column structure edits and part-level patching
 src/excel/tables.js      ListObject read/write helpers
 src/excel/create.js      new-workbook builder / template copy
-src/excel/evaluate.js    formula engine (56 functions)
+src/excel/evaluate.js    formula engine (60+ functions)
 src/excel/read.js        xlsx_inspect / xlsx_read output shapes
 src/excel/edit.js        operations, transaction, validation, append/sort/dedupe/replace
+src/excel/page.js        page setup, print area/titles, print pagination estimate
+src/excel/comments.js    legacy comments + VML note shapes
+src/excel/charts.js      chart parts and sparkline extension writer
+src/excel/layout.js      native layout diagnostics
+src/excel/analyze.js     static dependency / hard-coded audit
 src/excel/backup.js      backup list/create/restore
 src/excel/fsutil.js      atomic write, version hash, per-file lock
 src/excel/office.js      Host officeKit bridge for .xls/.ods and rendering
@@ -295,10 +318,15 @@ node test/transform.test.mjs
 node test/create.test.mjs
 node test/evaluate.test.mjs
 node test/preview.test.mjs
+node test/audit-fixes.test.mjs
+node test/jobs.test.mjs
+node test/native-features.test.mjs
 node test/png.test.mjs
 node test/tools.test.mjs
 node test/guidance.test.mjs
 node test/p2.test.mjs
+node test/p2-content.test.mjs
+node test/p2-review.test.mjs
 node test/client.test.mjs
 
 # independent openpyxl checks of edited / restructured / created workbooks

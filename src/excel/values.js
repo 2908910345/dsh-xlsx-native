@@ -59,6 +59,8 @@ export function serialToIso(serial, date1904, options = {}) {
 /** Truncate a number for compact output without losing integer precision. */
 export function cleanNumber(value) {
   if (!Number.isFinite(value)) return value
+  // Normalize negative zero so every tool result stays lossless JSON.
+  if (value === 0) return 0
   if (Number.isInteger(value)) return value
   return Number(value.toPrecision(15))
 }

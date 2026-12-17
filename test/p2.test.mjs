@@ -95,6 +95,8 @@ const changedPng = encodePng({ width: 8, height: 6, data: pixels(8, 6, data => {
 
 /** @type {any[]} */
 const conversions = []
+/** @type {any[]} */
+const renderRequests = []
 const fakeKit = {
   async convertTo(request) {
     conversions.push(request)
@@ -103,6 +105,7 @@ const fakeKit = {
     return { path: copy, bytes: (await fs.stat(copy)).size, missingFonts: [] }
   },
   async renderImages(request) {
+    renderRequests.push(request)
     return {
       images: [{ png: globalThis.__renderPng ?? basePng, width: 8, height: 6, sheet: request.sheet }],
       pageCount: 1,
@@ -133,6 +136,11 @@ assert.equal(conversions[0].format, 'xlsx')
 const rendered = await renderPng({ ctx: kitCtx, filePath: path.join(workdir, 'book.xlsx'), bytes: Buffer.alloc(1), version: 'v1', sheet: 'Sales', dpi: 120 })
 assert.equal(rendered.width, 8)
 assert.ok(Buffer.isBuffer(rendered.png))
+assert.ok(renderRequests.length > 0, 'renderPng asked the Office kit for an image')
+for (const request of renderRequests) {
+  assert.ok(request.maxPixels >= 1 && request.maxPixels <= 16_777_216, `maxPixels ${request.maxPixels} must fit the Host LibreOffice kit limit`)
+  assert.ok(request.maxDimension >= 1 && request.maxDimension <= 16_777_216, 'maxDimension must fit the Host LibreOffice kit limit')
+}
 
 /* visual ---------------------------------------------------------------- */
 

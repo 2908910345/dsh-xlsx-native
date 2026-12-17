@@ -2,8 +2,8 @@
  * dsh-xlsx-native — native OOXML read/edit tools for DeepSeek Harness.
  *
  * The plugin has no runtime npm dependencies. It imports only Node built-ins
- * and its own modules, registers ten model-facing tools on the Host
- * (inspect/read/create/edit/calc/backup/batch/visual/audit/convert), one
+ * and its own modules, registers thirteen model-facing tools on the Host
+ * (inspect/read/create/edit/job/calc/backup/batch/visual/audit/export/analyze/convert), one
  * `xlsx-rollback` slash command, and a workspace-visible state directory
  * (`.dsh-xlsx/`) for backups, the audit trail and visual baselines.
  *
@@ -41,6 +41,7 @@ try {
       locale: z.union([z.const('auto'), z.const('en'), z.const('zh')]).default('auto').description('Tool descriptions and error messages: auto, en or zh (工具与错误消息语言)').volatile(),
       audit: z.boolean().default(true).description('Append every committed change to .dsh-xlsx/audit.jsonl (记录审计日志)').volatile(),
       visualMode: z.union([z.const('off'), z.const('compare'), z.const('capture')]).default('compare').description('After an edit: compare the render with its baseline, capture a baseline, or skip (编辑后视觉校验模式)').volatile(),
+      jobWaitMs: z.number().min(0).max(300000).default(15000).description('How long xlsx_edit waits before returning a background job id (等待超时后转后台任务的毫秒数)').volatile(),
     })
   }
 } catch {

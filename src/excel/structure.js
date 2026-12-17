@@ -29,7 +29,10 @@ import { editCutsRange, rewriteStructuralReferences, shiftRange, shiftSpan } fro
  * @param {import('./workbook.js').Workbook} workbook
  * @param {any} sheet target worksheet record
  * @param {import('./shift.js').StructuralEdit} edit
- * @returns {{refs: number, parts: string[], warnings: string[], removed: number, moved: number}}
+ * @returns {{
+ *   refs: number, parts: string[], warnings: string[], removed: number, moved: number,
+ *   impact: Record<string, number>, refErrors: number, risk: {hasRefErrors: boolean}
+ * }}
  */
 export function applyStructuralEdit(workbook, sheet, edit) {
   const { root } = loadSheetRoot(workbook, sheet)
@@ -43,7 +46,28 @@ export function applyStructuralEdit(workbook, sheet, edit) {
   assertNoArrayFormulaCut(root, sheet.name, edit)
 
   const warnings = []
-  const stats = { refs: 0, parts: [], warnings, removed: 0, moved: 0 }
+  const stats = {
+    refs: 0,
+    parts: [],
+    warnings,
+    removed: 0,
+    moved: 0,
+    impact: {
+      formulas: 0,
+      definedNames: 0,
+      tables: 0,
+      charts: 0,
+      pivotCaches: 0,
+      comments: 0,
+      validations: 0,
+      conditionalFormats: 0,
+      hyperlinks: 0,
+      merges: 0,
+      filters: 0,
+    },
+    refErrors: 0,
+    risk: { hasRefErrors: false },
+  }
   const expandShared = expandSharedFormulas(root, sheet.name)
   if (expandShared > 0) {
     warnings.push(`expanded ${expandShared} shared formula cell(s) on "${sheet.name}" so their references stay correct`)
@@ -51,7 +75,7 @@ export function applyStructuralEdit(workbook, sheet, edit) {
 
   if (edit.axis === 'row') stats.removed = restructureRows(root, edit)
   else stats.removed = restructureColumns(root, edit)
-  rewriteSheetStructures(root, sheet.name, edit)
+  rewriteSheetStructures(root, sheet.name, edit, stats)
   invalidateSheetCaches(root)
   updateDimension(root)
 
@@ -62,7 +86,7 @@ export function applyStructuralEdit(workbook, sheet, edit) {
     if (item.kind !== 'worksheet' || !workbook.hasPart(item.partName)) continue
     if (item === sheet) {
       const doc = workbook.getSheetDoc(item)
-      const count = rewriteFormulas(doc, sheet.name, edit, true)
+      const count = rewriteFormulas(doc, sheet.name, edit, true, stats)
       if (count > 0) {
         workbook.markSheetDirty(item, doc)
         touched.add(item.partName)
@@ -73,7 +97,7 @@ export function applyStructuralEdit(workbook, sheet, edit) {
     const raw = workbook.getPart(item.partName)
     if (raw === undefined || !raw.toString('utf8').toLowerCase().includes(sheet.name.toLowerCase())) continue
     const doc = workbook.getSheetDoc(item)
-    const count = rewriteFormulas(doc, sheet.name, edit, false)
+    const count = rewriteFormulas(doc, sheet.name, edit, false, stats)
     if (count > 0) {
       workbook.markSheetDirty(item, doc)
       touched.add(item.partName)
@@ -81,15 +105,15 @@ export function applyStructuralEdit(workbook, sheet, edit) {
     stats.refs += count
   }
 
-  stats.refs += rewriteDefinedNames(workbook, sheet, edit, touched)
-  stats.refs += rewriteTables(workbook, sheet, root, edit, touched, warnings)
-  stats.refs += rewriteCharts(workbook, sheet.name, edit, touched)
-  const pivotRefs = rewritePivotCaches(workbook, sheet.name, edit, touched)
+  stats.refs += rewriteDefinedNames(workbook, sheet, edit, touched, stats)
+  stats.refs += rewriteTables(workbook, sheet, root, edit, touched, warnings, stats)
+  stats.refs += rewriteCharts(workbook, sheet.name, edit, touched, stats)
+  const pivotRefs = rewritePivotCaches(workbook, sheet.name, edit, touched, stats)
   stats.refs += pivotRefs
   if (pivotRefs > 0) {
     warnings.push(`adjusted ${pivotRefs} pivot-cache source range(s); refresh the pivot tables in Excel/WPS`)
   }
-  stats.refs += rewriteComments(workbook, sheet, root, edit, touched)
+  stats.refs += rewriteComments(workbook, sheet, root, edit, touched, stats)
   if (child(root, 'drawing') !== undefined) {
     warnings.push(`drawing/image anchors on "${sheet.name}" were not moved; reposition them in Excel/WPS if needed`)
   }
@@ -97,6 +121,7 @@ export function applyStructuralEdit(workbook, sheet, edit) {
     warnings.push(`translated ${stats.refs} reference(s) in ${[...touched].length} package part(s)`)
   }
   stats.parts = [...touched]
+  stats.risk.hasRefErrors = stats.refErrors > 0
   return stats
 }
 
@@ -261,17 +286,17 @@ function expandSharedFormulas(root, sheetName) {
 /* ------------------------------------------------------------------ */
 
 /** Rewrite merges, filters, validations, hyperlinks and panes. */
-function rewriteSheetStructures(root, sheetName, edit) {
-  rewriteMerges(root, edit)
-  rewriteFilter(root, edit)
-  rewriteConditionalFormats(root, edit, sheetName)
-  rewriteValidations(root, edit, sheetName)
-  rewriteHyperlinks(root, edit, sheetName)
+function rewriteSheetStructures(root, sheetName, edit, stats) {
+  rewriteMerges(root, edit, stats)
+  rewriteFilter(root, edit, stats)
+  rewriteConditionalFormats(root, edit, sheetName, stats)
+  rewriteValidations(root, edit, sheetName, stats)
+  rewriteHyperlinks(root, edit, sheetName, stats)
   rewritePanes(root, edit, sheetName)
   rewriteBreaks(root, edit)
 }
 
-function rewriteMerges(root, edit) {
+function rewriteMerges(root, edit, stats) {
   const mergeCells = child(root, 'mergeCells')
   if (mergeCells === undefined) return
   let changed = false
@@ -282,17 +307,21 @@ function rewriteMerges(root, edit) {
     if (shifted === null) {
       removeChild(mergeCells, element)
       changed = true
+      stats.impact.merges++
+      stats.refErrors++
       continue
     }
     if (shifted.r1 === shifted.r2 && shifted.c1 === shifted.c2) {
       removeChild(mergeCells, element)
       changed = true
+      stats.impact.merges++
       continue
     }
     const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
     if (next !== reference) {
       setAttr(element, 'ref', next)
       changed = true
+      stats.impact.merges++
     }
   }
   const remaining = children(mergeCells, 'mergeCell').length
@@ -300,29 +329,37 @@ function rewriteMerges(root, edit) {
   else if (changed) setAttr(mergeCells, 'count', String(remaining))
 }
 
-function rewriteFilter(root, edit) {
+function rewriteFilter(root, edit, stats) {
   const filter = child(root, 'autoFilter')
   if (filter === undefined) return
   const reference = attr(filter, 'ref')
   if (reference === undefined) return
   const shifted = shiftReferenceText(reference, edit, '')
-  if (shifted === null) removeChild(root, filter)
-  else setAttr(filter, 'ref', formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2))
+  if (shifted === null) {
+    removeChild(root, filter)
+    stats.impact.filters++
+    stats.refErrors++
+  } else {
+    const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
+    setAttr(filter, 'ref', next)
+    if (next !== reference) stats.impact.filters++
+  }
 }
 
-function rewriteConditionalFormats(root, edit, sheetName) {
+function rewriteConditionalFormats(root, edit, sheetName, stats) {
   for (const element of [...children(root, 'conditionalFormatting')]) {
     const sqref = attr(element, 'sqref')
     if (sqref === undefined) continue
     const result = rewriteStructuralReferences(sqref, edit, { sheetName, owned: true })
     if (result.count === 0) continue
+    recordImpact(stats, 'conditionalFormats', result.count, result.refErrors)
     const next = pruneRefList(result.text)
     if (next === '') removeChild(root, element)
     else setAttr(element, 'sqref', next)
   }
 }
 
-function rewriteValidations(root, edit, sheetName) {
+function rewriteValidations(root, edit, sheetName, stats) {
   const validations = child(root, 'dataValidations')
   if (validations === undefined) return
   for (const element of [...children(validations, 'dataValidation')]) {
@@ -330,6 +367,7 @@ function rewriteValidations(root, edit, sheetName) {
     if (sqref !== undefined) {
       const result = rewriteStructuralReferences(sqref, edit, { sheetName, owned: true })
       if (result.count > 0) {
+        recordImpact(stats, 'validations', result.count, result.refErrors)
         const next = pruneRefList(result.text)
         if (next === '') removeChild(validations, element)
         else setAttr(element, 'sqref', next)
@@ -339,7 +377,10 @@ function rewriteValidations(root, edit, sheetName) {
       const value = attr(element, name)
       if (value === undefined) continue
       const result = rewriteStructuralReferences(value, edit, { sheetName, owned: true })
-      if (result.count > 0) setAttr(element, name, result.text)
+      if (result.count > 0) {
+        setAttr(element, name, result.text)
+        recordImpact(stats, 'validations', result.count, result.refErrors)
+      }
     }
   }
 }
@@ -349,7 +390,7 @@ function pruneRefList(value) {
   return value.split(/\s+/u).filter(item => item !== '' && item !== '#REF!').join(' ')
 }
 
-function rewriteHyperlinks(root, edit, sheetName) {
+function rewriteHyperlinks(root, edit, sheetName, stats) {
   const hyperlinks = child(root, 'hyperlinks')
   if (hyperlinks === undefined) return
   for (const element of [...children(hyperlinks, 'hyperlink')]) {
@@ -358,14 +399,21 @@ function rewriteHyperlinks(root, edit, sheetName) {
       const shifted = shiftReferenceText(reference, edit, '')
       if (shifted === null) {
         removeChild(hyperlinks, element)
+        stats.impact.hyperlinks++
+        stats.refErrors++
         continue
       }
-      setAttr(element, 'ref', formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2))
+      const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
+      setAttr(element, 'ref', next)
+      if (next !== reference) stats.impact.hyperlinks++
     }
     const location = attr(element, 'location')
     if (location !== undefined) {
       const result = rewriteStructuralReferences(location, edit, { sheetName, owned: true })
-      if (result.count > 0) setAttr(element, 'location', result.text)
+      if (result.count > 0) {
+        setAttr(element, 'location', result.text)
+        recordImpact(stats, 'hyperlinks', result.count, result.refErrors)
+      }
     }
   }
   if (children(hyperlinks, 'hyperlink').length === 0) removeChild(root, hyperlinks)
@@ -434,9 +482,9 @@ function shiftReferenceText(reference, edit) {
 /* formulas, names, tables, charts, pivots, comments                    */
 /* ------------------------------------------------------------------ */
 
-function rewriteFormulas(doc, sheetName, edit, owned) {
+function rewriteFormulas(doc, sheetName, edit, owned, stats) {
   let count = 0
-  const visit = element => {
+  const visit = (element, parentTag) => {
     const tag = localName(element.name)
     if (tag === 'f' || tag === 'formula' || tag === 'calculatedColumnFormula' || tag === 'totalsRowFormula') {
       const current = getText(element)
@@ -446,6 +494,12 @@ function rewriteFormulas(doc, sheetName, edit, owned) {
           element.children = [text(result.text)]
           element.selfClosing = false
           count += result.count
+          const category = tag === 'formula' && parentTag === 'cfRule'
+            ? 'conditionalFormats'
+            : tag === 'calculatedColumnFormula' || tag === 'totalsRowFormula'
+              ? 'tables'
+              : 'formulas'
+          recordImpact(stats, category, result.count, result.refErrors)
         }
       }
     } else if (tag === 'hyperlink') {
@@ -455,6 +509,9 @@ function rewriteFormulas(doc, sheetName, edit, owned) {
         if (result.count > 0) {
           setAttr(element, 'location', result.text)
           count += result.count
+          // The edited sheet's hyperlinks were already accounted for by
+          // rewriteHyperlinks; other sheets only pass through here.
+          if (!owned) recordImpact(stats, 'hyperlinks', result.count, result.refErrors)
         }
       }
     } else if (tag === 'dataValidation') {
@@ -465,20 +522,21 @@ function rewriteFormulas(doc, sheetName, edit, owned) {
         if (result.count > 0) {
           setAttr(element, name, result.text)
           count += result.count
+          if (!owned) recordImpact(stats, 'validations', result.count, result.refErrors)
         }
       }
     }
     for (const item of element.children) {
-      if (item.type === 'element') visit(item)
+      if (item.type === 'element') visit(item, tag)
     }
   }
   for (const node of doc.children) {
-    if (node.type === 'element') visit(node)
+    if (node.type === 'element') visit(node, undefined)
   }
   return count
 }
 
-function rewriteDefinedNames(workbook, sheet, edit, touched) {
+function rewriteDefinedNames(workbook, sheet, edit, touched, stats) {
   let count = 0
   for (const item of workbook.getDefinedNames()) {
     const owned = item.localSheetId === sheet.index
@@ -487,13 +545,14 @@ function rewriteDefinedNames(workbook, sheet, edit, touched) {
     item.element.children = [text(result.text)]
     item.element.selfClosing = false
     count += result.count
+    recordImpact(stats, 'definedNames', result.count, result.refErrors)
     workbook.markXmlDirty(workbook.workbookPath, workbook.workbookDoc)
     touched.add(workbook.workbookPath)
   }
   return count
 }
 
-function rewriteTables(workbook, sheet, root, edit, touched, warnings) {
+function rewriteTables(workbook, sheet, root, edit, touched, warnings, stats) {
   const rels = workbook.loadRels(sheet.partName)
   let count = 0
   for (const relation of [...rels.map.values()]) {
@@ -516,12 +575,15 @@ function rewriteTables(workbook, sheet, root, edit, touched, warnings) {
     if (shifted === null || shifted.r2 - shifted.r1 + 1 < 2) {
       removeTable(workbook, sheet, root, relation, partName)
       warnings.push(`removed the table at ${reference} on "${sheet.name}" because the edit left it without a data row`)
+      stats.impact.tables++
+      stats.refErrors++
       continue
     }
     const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
     if (next !== reference) {
       setAttr(table, 'ref', next)
       count++
+      stats.impact.tables++
     }
     const filter = child(table, 'autoFilter')
     if (filter !== undefined) {
@@ -529,7 +591,12 @@ function rewriteTables(workbook, sheet, root, edit, touched, warnings) {
       const filterRange = filterRef === undefined ? null : parsePlainRange(filterRef)
       const shiftedFilter = filterRange === null ? null : shiftRange(filterRange, edit)
       if (shiftedFilter !== null) {
-        setAttr(filter, 'ref', formatRange(shiftedFilter.r1, shiftedFilter.c1, shiftedFilter.r2, shiftedFilter.c2))
+        const nextFilter = formatRange(shiftedFilter.r1, shiftedFilter.c1, shiftedFilter.r2, shiftedFilter.c2)
+        setAttr(filter, 'ref', nextFilter)
+        if (filterRef !== nextFilter) stats.impact.filters++
+      } else if (filterRange !== null) {
+        stats.impact.filters++
+        stats.refErrors++
       }
     }
     if (edit.axis === 'col') adjustTableColumns(table, range, edit)
@@ -597,7 +664,7 @@ function relationshipIdOf(element) {
   return undefined
 }
 
-function rewriteCharts(workbook, sheetName, edit, touched) {
+function rewriteCharts(workbook, sheetName, edit, touched, stats) {
   let count = 0
   for (const partName of workbook.entries.keys()) {
     if (!/^xl\/charts\/[^/]+\.xml$/u.test(partName)) continue
@@ -617,6 +684,7 @@ function rewriteCharts(workbook, sheetName, edit, touched) {
           element.children = [text(result.text)]
           element.selfClosing = false
           local += result.count
+          recordImpact(stats, 'charts', result.count, result.refErrors)
         }
       }
       for (const item of element.children) {
@@ -635,7 +703,7 @@ function rewriteCharts(workbook, sheetName, edit, touched) {
   return count
 }
 
-function rewritePivotCaches(workbook, sheetName, edit, touched) {
+function rewritePivotCaches(workbook, sheetName, edit, touched, stats) {
   let count = 0
   for (const partName of workbook.entries.keys()) {
     if (!/^xl\/pivotCache\/[^/]+\.xml$/u.test(partName)) continue
@@ -654,8 +722,13 @@ function rewritePivotCaches(workbook, sheetName, edit, touched) {
           const range = parsePlainRange(reference)
           const shifted = range === null ? null : shiftRange(range, edit)
           if (shifted !== null) {
-            setAttr(element, 'ref', formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2))
+            const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
+            setAttr(element, 'ref', next)
             local++
+            if (next !== reference) stats.impact.pivotCaches++
+          } else if (range !== null) {
+            stats.impact.pivotCaches++
+            stats.refErrors++
           }
         }
       }
@@ -675,7 +748,7 @@ function rewritePivotCaches(workbook, sheetName, edit, touched) {
   return count
 }
 
-function rewriteComments(workbook, sheet, root, edit, touched) {
+function rewriteComments(workbook, sheet, root, edit, touched, stats) {
   const rels = workbook.loadRels(sheet.partName)
   let count = 0
   for (const relation of rels.map.values()) {
@@ -697,12 +770,15 @@ function rewriteComments(workbook, sheet, root, edit, touched) {
       if (shifted === null) {
         removeChild(container, element)
         local++
+        stats.impact.comments++
+        stats.refErrors++
         continue
       }
       const next = formatRange(shifted.r1, shifted.c1, shifted.r2, shifted.c2)
       if (next !== reference) {
         setAttr(element, 'ref', next)
         local++
+        stats.impact.comments++
       }
     }
     if (local > 0) {
@@ -717,6 +793,12 @@ function rewriteComments(workbook, sheet, root, edit, touched) {
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
+
+/** Add a structural rewrite site's count to the impact summary. */
+function recordImpact(stats, category, count, refErrors = 0) {
+  if (count > 0) stats.impact[category] += count
+  if (refErrors > 0) stats.refErrors += refErrors
+}
 
 function parsePlainRange(reference) {
   const text = String(reference).replaceAll('$', '')

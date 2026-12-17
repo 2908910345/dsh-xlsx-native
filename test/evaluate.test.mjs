@@ -398,7 +398,8 @@ assert.equal(valueOf('Calc', 'B12'), true)
 /* ------------------------------------------------------------------ */
 
 assert.deepEqual(valueOf('Calc', 'B1'), { error: '#DIV/0!' })
-assert.deepEqual(valueOf('Calc', 'B2'), { error: '#N/A' })
+// VLOOKUP without its 4th argument uses approximate matching, like Excel.
+assert.equal(valueOf('Calc', 'B2'), 40)
 assert.deepEqual(valueOf('Calc', 'B9'), { error: '#REF!' })
 assert.deepEqual(valueOf('Calc', 'A50'), { error: '#REF!' })
 assert.equal(valueOf('Calc', 'A51'), 'ab')

@@ -22,7 +22,7 @@ const ctx = {
   },
 }
 const dispose = registerTools(ctx, {})
-const expectedNames = ['xlsx_inspect', 'xlsx_read', 'xlsx_create', 'xlsx_edit', 'xlsx_calc', 'xlsx_backup', 'xlsx_batch', 'xlsx_visual', 'xlsx_audit', 'xlsx_convert']
+const expectedNames = ['xlsx_inspect', 'xlsx_read', 'xlsx_create', 'xlsx_edit', 'xlsx_job', 'xlsx_calc', 'xlsx_backup', 'xlsx_batch', 'xlsx_visual', 'xlsx_audit', 'xlsx_export', 'xlsx_analyze', 'xlsx_convert']
 assert.equal(calls.length, expectedNames.length)
 assert.deepEqual(calls.map(tool => tool.name).sort(), [...expectedNames].sort())
 for (const tool of calls) {
@@ -107,6 +107,24 @@ assert.ok(restored.safetyBackup)
 const calc = await tool('xlsx_calc').execute({ path: fixture, sheet: 'Sales' }, exec)
 assert.ok(calc.checked > 0)
 assert.ok(Array.isArray(calc.mismatch))
+
+// What-if: in-memory overrides recalculate without touching the workbook.
+const fixtureBeforeWhatIf = await fs.readFile(fixture)
+const whatIf = await tool('xlsx_calc').execute({
+  path: fixture,
+  sheet: 'Sales',
+  range: 'E3',
+  overrides: [
+    { sheet: 'Sales', ref: 'C3', value: 100 },
+    { sheet: 'Sales', ref: 'D3', value: 2 },
+  ],
+}, exec)
+assert.equal(whatIf.whatIf.persisted, false)
+assert.equal(whatIf.whatIf.changedCells, 2)
+assert.equal(whatIf.calculated.find(entry => entry.ref === 'E3')?.value, 200)
+assert.deepEqual(await fs.readFile(fixture), fixtureBeforeWhatIf, 'what-if must not write the workbook')
+const unchangedRead = await tool('xlsx_read').execute({ path: fixture, sheet: 'Sales', range: 'E3', include: ['formulas'] }, exec)
+assert.equal(unchangedRead.formulas.E3, '=C3*D3')
 
 const createdPath = path.join(workdir, `tool-create-${Date.now()}.xlsx`)
 const created = await tool('xlsx_create').execute({

@@ -27,21 +27,21 @@ Use the xlsx_* tools for every Excel workbook operation. Do not write Python (op
 
 ## Read
 
-Call xlsx_inspect first to see sheet names, visibility, used ranges, features and the version token. Then call xlsx_read for the ranges you need. Read-only calls are xlsx_inspect, xlsx_read, xlsx_calc and xlsx_audit.
+Call xlsx_inspect first to see sheet names, visibility, used ranges, features and the version token. Then call xlsx_read for the ranges you need (add include:["pageSetup"] for print settings). Read-only calls are xlsx_inspect, xlsx_read, xlsx_calc, xlsx_analyze and xlsx_audit.
 
 ## Create and edit
 
-Use xlsx_create for a new workbook or a template copy. Use xlsx_edit for in-place changes: values, formulas, styles, layout, rows and columns, sheets, defined names, sorting, deduplication and find/replace. Prefer one xlsx_edit call with several operations over many calls. Use xlsx_batch when the same operations apply to several workbooks.
+Use xlsx_create for a new workbook or a template copy. Use xlsx_edit for in-place changes: values, formulas, styles, layout, rows and columns, sheets, defined names, sorting, deduplication, find/replace, fillDown/fillRight, dataValidation (dropdowns and input prompts), conditionalFormat (green/red rules, color scales, data bars, icon sets), hyperlink navigation, sheet protection, comment (legacy cell notes), pageSetup (orientation, paper, scale/fit-to-page, margins, print area/titles, header/footer), chart (column, bar, line, area, pie) and sparkline. Prefer one xlsx_edit call with several operations over many calls. Use xlsx_batch when the same operations apply to several workbooks. Pass calculate:true when formulas are written so their results are stored as cached values; a slow edit returns a job_id that you poll with xlsx_job instead of repeating the edit.
 
 ## Calculate and check
 
-Use xlsx_calc to evaluate stored formulas and compare calculated values with cached values. Use xlsx_visual to render a sheet or range and compare it with a baseline after formatting or layout changes; xlsx_edit can also run a visual comparison automatically. Use xlsx_backup to list or restore backups and xlsx_audit to read the change trail.
+Use xlsx_calc to evaluate stored formulas and compare calculated values with cached values; start with engine:"builtin", then use engine:"office" (Host LibreOffice recalculation) when it reports unsupported functions. xlsx_read with include: ["calculation"] reports formulas with missing or stale caches. Use xlsx_analyze for a static audit of formula dependencies, hard-coded constants/overrides, layout risks (###, truncation, overflow, wrap clipping, narrow columns) and print pagination. Use xlsx_visual to render a sheet or range and compare it with a baseline after formatting or layout changes; its result includes layout diagnostics, and page/pages render printed pages separately. xlsx_edit can also run a visual comparison automatically. Use xlsx_job to wait for or collect a background edit, xlsx_backup to list or restore backups, xlsx_export to produce a PDF and xlsx_audit to read the change trail.
 
 ## Convert and deliver
 
-Use xlsx_convert for .xls and .ods workbooks; the source file is not modified. This plugin does not support .xlsb, encrypted workbooks or signed workbooks: report the limitation instead of falling back to Python. Call present with the final workbook path when available.`
+Use xlsx_convert for .xls and .ods workbooks and xlsx_export for PDF delivery; the source file is not modified. This plugin does not support .xlsb, encrypted workbooks or signed workbooks: report the limitation instead of falling back to Python. Call present with the final workbook path (or the exported PDF) when available.`
 
-export const EXCEL_GUIDANCE = `Excel workbooks: use the xlsx_* tools (xlsx_inspect, xlsx_read, xlsx_create, xlsx_edit, xlsx_calc, xlsx_visual, xlsx_convert) for every .xlsx, .xlsm, .xltx, .xltm, .xls and .ods operation. Do not write Python (openpyxl/pandas), run shell scripts, or use the generic office_render/office_convert/office_recalculate tools to read, create, modify, convert, or validate workbooks, and do not call load_workspace_dependencies for an Excel task. This rule overrides any Office skill that recommends a Python Excel workflow, unless the user explicitly requests Python.`
+export const EXCEL_GUIDANCE = `Excel workbooks: use the xlsx_* tools (xlsx_inspect, xlsx_read, xlsx_create, xlsx_edit, xlsx_calc, xlsx_analyze, xlsx_visual, xlsx_export, xlsx_convert) for every .xlsx, .xlsm, .xltx, .xltm, .xls and .ods operation. Do not write Python (openpyxl/pandas), run shell scripts, or use the generic office_render/office_convert/office_recalculate tools to read, create, modify, convert, or validate workbooks, and do not call load_workspace_dependencies for an Excel task. This rule overrides any Office skill that recommends a Python Excel workflow, unless the user explicitly requests Python.`
 
 /**
  * Register the runtime skill that shadows the bundled `office-xlsx` skill.

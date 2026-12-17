@@ -43,9 +43,12 @@ export const ERROR_CODES = Object.freeze({
   APPROVAL_REQUIRED: 'APPROVAL_REQUIRED',
   OFFICE_UNAVAILABLE: 'OFFICE_UNAVAILABLE',
   CONVERT_FAILED: 'CONVERT_FAILED',
+  EXPORT_FAILED: 'EXPORT_FAILED',
+  RECALC_FAILED: 'RECALC_FAILED',
   XLS_WRITE_UNSUPPORTED: 'XLS_WRITE_UNSUPPORTED',
   VISUAL_FAILED: 'VISUAL_FAILED',
   BATCH_FAILED: 'BATCH_FAILED',
+  JOB_NOT_FOUND: 'JOB_NOT_FOUND',
 })
 
 /**
@@ -192,9 +195,12 @@ const ZH_CODE_TEXT = {
   APPROVAL_REQUIRED: '写入需要用户批准',
   OFFICE_UNAVAILABLE: 'Office 引擎不可用',
   CONVERT_FAILED: '转换 .xlsx 失败',
+  EXPORT_FAILED: '导出 PDF 失败',
+  RECALC_FAILED: 'LibreOffice 重算失败',
   XLS_WRITE_UNSUPPORTED: '不支持就地写入 .xls',
   VISUAL_FAILED: '视觉校验失败',
   BATCH_SKIPPED: '批量操作已跳过',
+  JOB_NOT_FOUND: '后台任务不存在或已过期',
   ZIP_INVALID: '文件不是有效的 xlsx 包',
   ZIP_ENCRYPTED: '工作簿已加密',
   ZIP_UNSUPPORTED: '工作簿使用了不支持的压缩方式',
@@ -230,5 +236,10 @@ export function toToolError(error, locale = 'en') {
   if (hint !== undefined && hint !== '') payload.hint = hint
   if (detail !== undefined) payload.detail = detail
   if (classified.details !== undefined && Object.keys(classified.details).length > 0) payload.details = classified.details
-  return { ok: false, error: payload }
+  const result = { ok: false, error: payload }
+  if (classified.details !== undefined && classified.details !== null && typeof classified.details === 'object') {
+    if (typeof classified.details.applied === 'boolean') result.applied = classified.details.applied
+    if (Array.isArray(classified.details.executedOperations)) result.executedOperations = classified.details.executedOperations
+  }
+  return result
 }

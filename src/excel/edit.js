@@ -11,29 +11,32 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createBackup, removeBackup } from './backup.js'
-import { fail, asXlsxError } from './errors.js'
+import { XlsxError, fail, asXlsxError } from './errors.js'
 import { fileIdentity, readFileBounded, resolveFilePath, statRegularFile, versionOf, withFileLock, writeFileAtomic } from './fsutil.js'
-import { openWorkbook, relsPathFor } from './workbook.js'
+import { openWorkbook, relsPathFor, insertWorksheetElement } from './workbook.js'
 import { applyStructuralEdit } from './structure.js'
 import {
   applyAutoFilter, applyColumns, applyFreeze, applyLayout, applyMerge, applyRows, applyUnmerge,
   readCellSnapshot, scanSheetCells, setCellContent, setCellStyle, clearCellContent,
   loadSheetRoot, ensureSheetData, updateDimension, SheetIndex, mergedRangeAt,
-  expandSharedFormulaGroup, assertNotInArrayFormula,
+  expandSharedFormulaGroup, assertNotInArrayFormula, setCellCachedValue, usedRange,
 } from './sheet.js'
-import { attr as xmlAttr, child as xmlChild, children as xmlChildren, getText as xmlText, removeChild as xmlRemoveChild, setAttr as xmlSetAttr, text as xmlTextNode } from './xml.js'
-import { isDateFormatCode } from './styles.js'
+import { attr as xmlAttr, child as xmlChild, children as xmlChildren, el as xmlElement, getText as xmlText, removeChild as xmlRemoveChild, setAttr as xmlSetAttr, text as xmlTextNode } from './xml.js'
+import { colorAttributes, isDateFormatCode } from './styles.js'
 import { parseCellRef, parseLineSelection, parseRange, formatRange, rangeCellCount, formatCellRef, columnToIndex } from './refs.js'
 import { isIsoDateString, isoToSerial } from './values.js'
 import { findTable, saveTable, setTableRange } from './tables.js'
 import { translateFormula } from './formula.js'
-import { evaluateWorkbook } from './evaluate.js'
+import { evaluateWorkbook, supportedFunctions } from './evaluate.js'
 import { readWorkbookRange } from './read.js'
+import { applyComments } from './comments.js'
+import { applyPageSetup } from './page.js'
+import { applyChart, applySparkline } from './charts.js'
+import { analyzeWorkbook } from './analyze.js'
+import { recommendedColumnWidths } from './layout.js'
 import os from 'node:os'
 
 const EDITABLE_EXTENSIONS = new Set(['.xlsx', '.xlsm', '.xltx', '.xltm'])
-const MAX_OPERATIONS = 200
-const MAX_STYLE_CELLS = 20_000
 const MAX_SET_CELLS = 200_000
 const MAX_DIFF = 50
 
@@ -45,7 +48,6 @@ const MAX_DIFF = 50
  */
 export function applyOperations(workbook, operations, options = {}) {
   if (!Array.isArray(operations) || operations.length === 0) fail('INVALID_OPERATION', 'operations must be a non-empty array')
-  if (operations.length > MAX_OPERATIONS) fail('INVALID_OPERATION', `at most ${MAX_OPERATIONS} operations are allowed per call`)
   const context = {
     workbook,
     styles: workbook.getStyles(),
@@ -57,35 +59,71 @@ export function applyOperations(workbook, operations, options = {}) {
     formulasWritten: 0,
     formulaTouched: false,
     operations: operations.length,
+    executedOperations: [],
+    dateConversions: [],
+    structuralImpact: [],
   }
   operations.forEach((operation, index) => {
     if (operation === null || typeof operation !== 'object' || Array.isArray(operation)) {
       fail('INVALID_OPERATION', `operation ${index + 1} must be an object`)
     }
     const name = operation.op
-    switch (name) {
-      case 'set': applySet(context, operation, index); break
-      case 'style': applyStyle(context, operation, index); break
-      case 'clear': applyClear(context, operation, index); break
-      case 'merge': applyMergeOperation(context, operation, index); break
-      case 'unmerge': applyUnmergeOperation(context, operation, index); break
-      case 'column': applyColumnOperation(context, operation, index); break
-      case 'row': applyRowOperation(context, operation, index); break
-      case 'insertRows': applyStructuralOperation(context, operation, index, 'row', 'insert'); break
-      case 'deleteRows': applyStructuralOperation(context, operation, index, 'row', 'delete'); break
-      case 'insertColumns': applyStructuralOperation(context, operation, index, 'col', 'insert'); break
-      case 'deleteColumns': applyStructuralOperation(context, operation, index, 'col', 'delete'); break
-      case 'append': applyAppendOperation(context, operation, index); break
-      case 'sort': applySortOperation(context, operation, index); break
-      case 'dedupe': applyDedupeOperation(context, operation, index); break
-      case 'replace': applyReplaceOperation(context, operation, index); break
-      case 'freeze': applyFreezeOperation(context, operation, index); break
-      case 'autofilter': applyAutoFilterOperation(context, operation, index); break
-      case 'layout': applyLayoutOperation(context, operation, index); break
-      case 'sheet': applySheetOperation(context, operation, index); break
-      case 'defineName': applyDefineNameOperation(context, operation, index); break
-      default:
-        fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, sort, dedupe, replace, freeze, autofilter, layout, sheet or defineName`)
+    try {
+      switch (name) {
+        case 'set': applySet(context, operation, index); break
+        case 'style': applyStyle(context, operation, index); break
+        case 'clear': applyClear(context, operation, index); break
+        case 'merge': applyMergeOperation(context, operation, index); break
+        case 'unmerge': applyUnmergeOperation(context, operation, index); break
+        case 'column': applyColumnOperation(context, operation, index); break
+        case 'row': applyRowOperation(context, operation, index); break
+        case 'insertRows': applyStructuralOperation(context, operation, index, 'row', 'insert'); break
+        case 'deleteRows': applyStructuralOperation(context, operation, index, 'row', 'delete'); break
+        case 'insertColumns': applyStructuralOperation(context, operation, index, 'col', 'insert'); break
+        case 'deleteColumns': applyStructuralOperation(context, operation, index, 'col', 'delete'); break
+        case 'append': applyAppendOperation(context, operation, index); break
+        case 'fillDown': applyFillOperation(context, operation, index, 'down'); break
+        case 'fillRight': applyFillOperation(context, operation, index, 'right'); break
+        case 'sort': applySortOperation(context, operation, index); break
+        case 'dedupe': applyDedupeOperation(context, operation, index); break
+        case 'replace': applyReplaceOperation(context, operation, index); break
+        case 'freeze': applyFreezeOperation(context, operation, index); break
+        case 'autofilter': applyAutoFilterOperation(context, operation, index); break
+        case 'layout': applyLayoutOperation(context, operation, index); break
+        case 'sheet': applySheetOperation(context, operation, index); break
+        case 'defineName': applyDefineNameOperation(context, operation, index); break
+        case 'dataValidation': applyDataValidationOperation(context, operation, index); break
+        case 'conditionalFormat': applyConditionalFormatOperation(context, operation, index); break
+        case 'protect': applyProtectOperation(context, operation, index); break
+        case 'hyperlink': applyHyperlinkOperation(context, operation, index); break
+        case 'comment': applyCommentOperation(context, operation, index); break
+        case 'pageSetup': applyPageSetupOperation(context, operation, index); break
+        case 'chart': applyChartOperation(context, operation, index); break
+        case 'sparkline': applySparklineOperation(context, operation, index); break
+        case 'autoFitColumns': applyAutoFitColumnsOperation(context, operation, index); break
+        default:
+          fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, fillDown, fillRight, sort, dedupe, replace, freeze, autofilter, layout, sheet, defineName, dataValidation, conditionalFormat, protect, hyperlink, comment, pageSetup, chart, sparkline or autoFitColumns`)
+      }
+      context.executedOperations.push({
+        index: index + 1,
+        op: name,
+        ...(typeof operation.sheet === 'string' || typeof operation.sheet === 'number' ? { sheet: operation.sheet } : {}),
+        ...(typeof operation.range === 'string' ? { range: operation.range } : {}),
+        ...(name === 'sheet' && typeof operation.name === 'string' ? { name: operation.name } : {}),
+      })
+    } catch (error) {
+      const wrapped = withOperationContext(error, index)
+      if (wrapped !== null && typeof wrapped === 'object') {
+        const existing = wrapped.details !== null && typeof wrapped.details === 'object' ? wrapped.details : {}
+        wrapped.details = {
+          ...existing,
+          applied: false,
+          failedOperation: index + 1,
+          totalOperations: operations.length,
+          executedOperations: context.executedOperations,
+        }
+      }
+      throw wrapped
     }
   })
 
@@ -124,6 +162,10 @@ export function applyOperations(workbook, operations, options = {}) {
   if (context.formulasWritten > 0) {
     context.warnings.push('Formula results are not calculated by DSH; the workbook is marked for full recalculation when opened in Excel/WPS.')
   }
+  if (context.dateConversions.length > 0) {
+    const samples = context.dateConversions.slice(0, 5).map(entry => `${entry.sheet}!${entry.ref}`).join(', ')
+    context.warnings.push(`converted ${context.dateConversions.length} ISO date string(s) to Excel date serials (${samples}${context.dateConversions.length > 5 ? ', ...' : ''}); pass valueType:"text" to keep them as text`)
+  }
   return {
     changes,
     warnings: context.warnings,
@@ -131,7 +173,29 @@ export function applyOperations(workbook, operations, options = {}) {
     formulasWritten: context.formulasWritten,
     stylesCreated: context.styles.created,
     formulaTouched: formulaChanged,
+    executedOperations: context.executedOperations,
+    dateConversions: context.dateConversions,
+    structuralImpact: context.structuralImpact,
   }
+}
+
+/** Prefix an operation failure with its 1-based operation index once. */
+function withOperationContext(error, index) {
+  const prefix = `operation ${index + 1}:`
+  if (error instanceof XlsxError) {
+    if (error.message.startsWith(prefix)) return error
+    return new XlsxError(error.code, `${prefix} ${error.message}`, {
+      cause: error,
+      hint: error.hint,
+      retryable: error.retryable,
+      details: error.details,
+      zh: error.zh === undefined ? undefined : `${prefix} ${error.zh}`,
+      zhHint: error.zhHint,
+    })
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.startsWith(prefix)) return error
+  return new Error(`${prefix} ${message}`, { cause: error })
 }
 
 function sheetFor(context, operation, index) {
@@ -197,9 +261,9 @@ function applySet(context, operation, index) {
     }
     const width = range.c2 - range.c1 + 1
     const height = range.r2 - range.r1 + 1
-    const values = matrix(operation.values, height, width, 'values')
-    const formulas = matrix(operation.formulas, height, width, 'formulas')
-    const styles = operation.styles === undefined ? undefined : matrix(operation.styles, height, width, 'styles')
+    const values = matrix(operation.values, height, width, `operation ${index + 1}: values`)
+    const formulas = matrix(operation.formulas, height, width, `operation ${index + 1}: formulas`)
+    const styles = operation.styles === undefined ? undefined : matrix(operation.styles, height, width, `operation ${index + 1}: styles`)
     for (let row = 0; row < height; row++) {
       for (let column = 0; column < width; column++) {
         const value = values?.[row]?.[column]
@@ -213,6 +277,7 @@ function applySet(context, operation, index) {
         const reference = formatCellRef(range.r1 + row, range.c1 + column)
         writeCell(context, sheet, root, indexer, reference, {
           ...(hasValue ? { value } : {}),
+          ...(hasValue ? { valueType: operation.valueType } : {}),
           ...(hasFormula ? { formula } : {}),
           ...(hasCellStyle ? { style: requireStyleObject(cellStyle) } : {}),
           baseStyle,
@@ -224,7 +289,6 @@ function applySet(context, operation, index) {
 
   if (operation.cells !== undefined) {
     if (!Array.isArray(operation.cells) || operation.cells.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: cells must be a non-empty array`)
-    if (operation.cells.length > MAX_STYLE_CELLS) fail('INVALID_OPERATION', `operation ${index + 1}: at most ${MAX_STYLE_CELLS} cells per call`)
     for (const entry of operation.cells) {
       if (entry === null || typeof entry !== 'object') fail('INVALID_OPERATION', `operation ${index + 1}: each cells entry must be an object`)
       if (typeof entry.ref !== 'string') fail('INVALID_OPERATION', `operation ${index + 1}: each cells entry needs a ref`)
@@ -240,6 +304,7 @@ function applySet(context, operation, index) {
       if (hasFormula && (hasValue || hasClear)) fail('INVALID_OPERATION', `operation ${index + 1}: cell ${reference} cannot combine formula with value/clear`)
       writeCell(context, sheet, root, indexer, reference, {
         ...(hasValue ? { value: entry.value } : {}),
+        ...(hasValue && (entry.valueType !== undefined || operation.valueType !== undefined) ? { valueType: entry.valueType ?? operation.valueType } : {}),
         ...(hasFormula ? { formula: entry.formula } : {}),
         ...(hasStyle ? { style: requireStyleObject(entry.style) } : {}),
         ...(hasClear ? { clear: entry.clear } : {}),
@@ -276,7 +341,7 @@ function writeCell(context, sheet, root, indexer, reference, spec) {
   const clearStyle = clear === 'style'
   const clearContent = clear === 'content'
   const writesContent = Object.hasOwn(spec, 'value') || Object.hasOwn(spec, 'formula')
-  const writesStyle = spec.baseStyle !== undefined || spec.style !== undefined
+  const writesStyle = spec.baseStyle !== undefined || spec.style !== undefined || spec.exactStyle !== undefined
 
   if (writesContent) {
     assertNotInArrayFormula(root, reference)
@@ -301,11 +366,15 @@ function writeCell(context, sheet, root, indexer, reference, spec) {
   if (clearAll) indexer.removeCell(parsed.row, parsed.col)
 
   let targetXf = clearAll || clearStyle ? 0 : before.style
-  if (spec.baseStyle !== undefined) {
-    targetXf = context.styles.resolve(spec.baseStyle, targetXf, 'merge').index
-  }
-  if (spec.style !== undefined) {
-    targetXf = context.styles.resolve(spec.style, targetXf, 'merge').index
+  try {
+    if (spec.baseStyle !== undefined) {
+      targetXf = context.styles.resolve(spec.baseStyle, targetXf, 'merge').index
+    }
+    if (spec.style !== undefined) {
+      targetXf = context.styles.resolve(spec.style, targetXf, 'merge').index
+    }
+  } catch (error) {
+    throw styleContextError(error, sheet.name, reference)
   }
   if (spec.exactStyle !== undefined) targetXf = spec.exactStyle
 
@@ -326,8 +395,28 @@ function writeCell(context, sheet, root, indexer, reference, spec) {
     if (body === '') fail('INVALID_VALUE', `formula for ${sheet.name}!${reference} is empty after removing the leading "="`)
     setCellContent(target, { formula: body })
   } else if (Object.hasOwn(spec, 'value')) {
-    const value = coerceValue(context, spec.value, targetXf)
-    setCellContent(target, { value })
+    const coerced = coerceValue(context, spec.value, targetXf, {
+      valueType: spec.valueType,
+      sheet: sheet.name,
+      reference,
+    })
+    if (coerced.needsDateStyle) {
+      try {
+        targetXf = context.styles.resolve({ numFmt: 'yyyy-mm-dd' }, targetXf, 'merge').index
+      } catch (error) {
+        throw styleContextError(error, sheet.name, reference)
+      }
+    }
+    if (coerced.date === true) {
+      context.dateConversions.push({
+        sheet: sheet.name,
+        ref: reference,
+        writtenType: 'date',
+        source: typeof spec.value === 'string' ? spec.value : undefined,
+        serial: coerced.value,
+      })
+    }
+    setCellContent(target, { value: coerced.value })
   } else if (clearContent) {
     clearCellContent(target)
   }
@@ -340,14 +429,60 @@ function normalizeFormula(formula) {
   return text.startsWith('=') ? text.slice(1) : text
 }
 
-function coerceValue(context, value, xfIndex) {
+const VALUE_TYPES = new Set(['auto', 'text', 'date', 'number', 'boolean'])
+
+function coerceValue(context, value, xfIndex, options = {}) {
+  const valueType = options.valueType === undefined || options.valueType === null ? 'auto' : options.valueType
+  if (!VALUE_TYPES.has(valueType)) {
+    fail('INVALID_VALUE', `operation valueType must be one of auto, text, date, number or boolean, got ${JSON.stringify(valueType)}`)
+  }
+  const where = options.sheet === undefined || options.reference === undefined ? '' : ` for ${options.sheet}!${options.reference}`
+  const dateSerial = (text, label) => {
+    try {
+      return isoToSerial(text, context.workbook.date1904)
+    } catch (error) {
+      fail('INVALID_VALUE', `cannot convert "${text}" to an Excel date${where}: ${error instanceof Error ? error.message : String(error)}`, 'Use an ISO date such as 2024-01-31.', { cause: error })
+    }
+  }
+  if (valueType === 'text') {
+    return { value: value === null || value === undefined ? value : String(value), date: false, needsDateStyle: false }
+  }
+  if (valueType === 'date') {
+    let serial
+    if (typeof value === 'number' && Number.isFinite(value)) serial = value
+    else if (typeof value === 'string' && isIsoDateString(value)) serial = dateSerial(value)
+    else fail('INVALID_VALUE', `value${where} cannot be written as a date: expected an ISO date string such as "2024-01-31" or an Excel serial number`)
+    return {
+      value: serial,
+      date: true,
+      needsDateStyle: !context.styles.isDateStyle(xfIndex),
+    }
+  }
+  if (valueType === 'number') {
+    const number = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN)
+    if (!Number.isFinite(number)) fail('INVALID_VALUE', `value${where} is not a finite number: ${JSON.stringify(value)}`)
+    return { value: number, date: false, needsDateStyle: false }
+  }
+  if (valueType === 'boolean') {
+    if (typeof value === 'boolean') return { value, date: false, needsDateStyle: false }
+    if (value === 1 || value === 0) return { value: value === 1, date: false, needsDateStyle: false }
+    if (typeof value === 'string' && /^(true|false)$/iu.test(value.trim())) return { value: value.trim().toLowerCase() === 'true', date: false, needsDateStyle: false }
+    fail('INVALID_VALUE', `value${where} is not a boolean: ${JSON.stringify(value)}`)
+  }
   if (typeof value === 'string' && isIsoDateString(value)) {
-    const code = context.styles.numberFormatCode(xfIndex)
-    if (isDateFormatCode(code)) {
-      try {
-        return isoToSerial(value, context.workbook.date1904)
-      } catch (error) {
-        throw new Error(`cannot convert "${value}" to an Excel date: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+    // Auto-detect ISO date strings and store them as Excel serial dates. The
+    // caller can pass valueType:"text" to keep an ISO-looking string as text.
+    let serial
+    try {
+      serial = isoToSerial(value, context.workbook.date1904)
+    } catch {
+      serial = undefined
+    }
+    if (serial !== undefined) {
+      return {
+        value: serial,
+        date: true,
+        needsDateStyle: !context.styles.isDateStyle(xfIndex),
       }
     }
   }
@@ -357,7 +492,7 @@ function coerceValue(context, value, xfIndex) {
   if (value !== null && value !== undefined && typeof value === 'object') {
     fail('INVALID_VALUE', 'cell values must be strings, numbers, booleans or null')
   }
-  return value
+  return { value, date: false, needsDateStyle: false }
 }
 
 /* ------------------------------------------------------------------ */
@@ -366,33 +501,85 @@ function coerceValue(context, value, xfIndex) {
 
 function applyStyle(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
-  const range = sheetRange(operation, index)
-  if (rangeCellCount(range) > MAX_STYLE_CELLS) fail('INVALID_OPERATION', `operation ${index + 1}: at most ${MAX_STYLE_CELLS} cells can be styled at once`)
-  const style = requireStyleObject(operation.style)
-  const mode = operation.mode ?? 'merge'
-  if (mode !== 'merge' && mode !== 'replace') fail('INVALID_OPERATION', `operation ${index + 1}: mode must be "merge" or "replace"`)
+  const targets = []
+  if (operation.ranges !== undefined) {
+    if (!Array.isArray(operation.ranges) || operation.ranges.length === 0) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: style.ranges must be a non-empty array of {range, style, mode?}`)
+    }
+    for (const [position, target] of operation.ranges.entries()) {
+      if (target === null || typeof target !== 'object' || Array.isArray(target)) {
+        fail('INVALID_OPERATION', `operation ${index + 1}: style.ranges[${position}] must be an object like {"range":"A1:D4","style":{"border":"thin"}}`)
+      }
+      if (typeof target.range !== 'string' || target.range.trim() === '') {
+        fail('INVALID_OPERATION', `operation ${index + 1}: style.ranges[${position}] needs a range`)
+      }
+      targets.push({
+        range: parseOperationRange(target.range, index),
+        style: requireStyleObject(target.style),
+        mode: target.mode ?? 'merge',
+      })
+    }
+  } else {
+    targets.push({
+      range: sheetRange(operation, index),
+      style: requireStyleObject(operation.style),
+      mode: operation.mode ?? 'merge',
+    })
+  }
   const { root } = loadSheetRoot(context.workbook, sheet)
   markDirty(context, sheet, root)
   const indexer = new SheetIndex(root)
-  for (let row = range.r1; row <= range.r2; row++) {
-    for (let column = range.c1; column <= range.c2; column++) {
-      const reference = formatCellRef(row, column)
-      const cell = indexer.cell(reference)
-      const before = readCellSnapshot(context.workbook, cell)
-      const resolved = context.styles.resolve(style, before.style, mode)
-      if (resolved.index === before.style) continue
-      const target = indexer.ensureCell(row, column)
-      setCellStyle(target, resolved.index)
-      const after = readCellSnapshot(context.workbook, target)
-      recordChange(context, sheet, reference, before, after)
+  for (const targetRange of targets) {
+    const { range, style, mode } = targetRange
+    if (mode !== 'merge' && mode !== 'replace') fail('INVALID_OPERATION', `operation ${index + 1}: mode must be "merge" or "replace"`)
+    for (let row = range.r1; row <= range.r2; row++) {
+      for (let column = range.c1; column <= range.c2; column++) {
+        const reference = formatCellRef(row, column)
+        const cell = indexer.cell(reference)
+        const before = readCellSnapshot(context.workbook, cell)
+        let resolved
+        try {
+          resolved = context.styles.resolve(style, before.style, mode)
+        } catch (error) {
+          throw styleContextError(error, sheet.name, reference)
+        }
+        if (resolved.index === before.style) continue
+        const target = indexer.ensureCell(row, column)
+        setCellStyle(target, resolved.index)
+        const after = readCellSnapshot(context.workbook, target)
+        recordChange(context, sheet, reference, before, after)
+      }
     }
   }
+}
+
+/** Parse a range string, prefixing the operation index in the error. */
+function parseOperationRange(text, index) {
+  try {
+    return parseRange(text)
+  } catch (error) {
+    throw new Error(`operation ${index + 1}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
+}
+
+function styleContextError(error, sheetName, reference) {
+  const message = `invalid style for ${sheetName}!${reference}: ${error instanceof Error ? error.message : String(error)}`
+  if (error instanceof XlsxError) {
+    return new XlsxError(error.code, message, {
+      cause: error,
+      hint: error.hint,
+      retryable: error.retryable,
+      details: error.details,
+      zh: error.zh === undefined ? undefined : `样式 ${sheetName}!${reference} 不合法：${error.zh}`,
+      zhHint: error.zhHint,
+    })
+  }
+  return new Error(message, { cause: error })
 }
 
 function applyClear(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const range = sheetRange(operation, index)
-  if (rangeCellCount(range) > MAX_STYLE_CELLS) fail('INVALID_OPERATION', `operation ${index + 1}: at most ${MAX_STYLE_CELLS} cells can be cleared at once`)
   const what = operation.what ?? 'content'
   if (!['content', 'style', 'all'].includes(what)) fail('INVALID_OPERATION', `operation ${index + 1}: what must be "content", "style" or "all"`)
   const { root } = loadSheetRoot(context.workbook, sheet)
@@ -447,14 +634,32 @@ function applyUnmergeOperation(context, operation, index) {
 
 function applyColumnOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
-  const selections = parseLineSelection(operation.columns ?? fail('INVALID_OPERATION', `operation ${index + 1}: column needs columns`), 'column')
   const { root } = loadSheetRoot(context.workbook, sheet)
   const style = operation.style === undefined ? undefined : context.styles.resolve(requireStyleObject(operation.style), 0, 'merge').index
-  const changed = applyColumns(root, selections, {
-    width: operation.width,
-    hidden: operation.hidden,
-    style,
-  })
+  let changed = 0
+  if (operation.columns !== undefined || operation.width !== undefined || operation.hidden !== undefined || operation.style !== undefined) {
+    const selections = parseLineSelection(operation.columns ?? fail('INVALID_OPERATION', `operation ${index + 1}: column needs columns`), 'column')
+    changed += applyColumns(root, selections, {
+      width: operation.width,
+      hidden: operation.hidden,
+      style,
+    })
+  }
+  if (operation.widths !== undefined) {
+    if (operation.widths === null || typeof operation.widths !== 'object' || Array.isArray(operation.widths)) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: column.widths must be an object mapping a column selection to a width, such as {"A": 14, "B:C": 18}`)
+    }
+    const entries = Object.entries(operation.widths)
+    if (entries.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: column.widths must contain at least one entry`)
+    for (const [selectionText, width] of entries) {
+      const selections = parseLineSelection(selectionText, 'column')
+      if (typeof width !== 'number' || !Number.isFinite(width)) fail('INVALID_OPERATION', `operation ${index + 1}: column.widths["${selectionText}"] must be a finite number`)
+      changed += applyColumns(root, selections, { width, hidden: operation.hidden, style })
+    }
+  }
+  if (operation.columns === undefined && operation.widths === undefined) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: column needs columns or widths`)
+  }
   if (changed > 0) {
     markDirty(context, sheet, root)
     context.structural++
@@ -464,14 +669,32 @@ function applyColumnOperation(context, operation, index) {
 
 function applyRowOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
-  const selections = parseLineSelection(operation.rows ?? fail('INVALID_OPERATION', `operation ${index + 1}: row needs rows`), 'row')
   const { root } = loadSheetRoot(context.workbook, sheet)
   const style = operation.style === undefined ? undefined : context.styles.resolve(requireStyleObject(operation.style), 0, 'merge').index
-  const changed = applyRows(root, selections, {
-    height: operation.height,
-    hidden: operation.hidden,
-    style,
-  })
+  let changed = 0
+  if (operation.rows !== undefined || operation.height !== undefined || operation.hidden !== undefined || operation.style !== undefined) {
+    const selections = parseLineSelection(operation.rows ?? fail('INVALID_OPERATION', `operation ${index + 1}: row needs rows`), 'row')
+    changed += applyRows(root, selections, {
+      height: operation.height,
+      hidden: operation.hidden,
+      style,
+    })
+  }
+  if (operation.heights !== undefined) {
+    if (operation.heights === null || typeof operation.heights !== 'object' || Array.isArray(operation.heights)) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: row.heights must be an object mapping a row selection to a height, such as {"2": 24, "3:5": 18}`)
+    }
+    const entries = Object.entries(operation.heights)
+    if (entries.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: row.heights must contain at least one entry`)
+    for (const [selectionText, height] of entries) {
+      const selections = parseLineSelection(selectionText, 'row')
+      if (typeof height !== 'number' || !Number.isFinite(height)) fail('INVALID_OPERATION', `operation ${index + 1}: row.heights["${selectionText}"] must be a finite number`)
+      changed += applyRows(root, selections, { height, hidden: operation.hidden, style })
+    }
+  }
+  if (operation.rows === undefined && operation.heights === undefined) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: row needs rows or heights`)
+  }
   if (changed > 0) {
     markDirty(context, sheet, root)
     context.structural++
@@ -495,6 +718,20 @@ function applyStructuralOperation(context, operation, index, axis, mode) {
   markDirty(context, sheet, root)
   const stats = applyStructuralEdit(context.workbook, sheet, edit)
   context.warnings.push(...stats.warnings)
+  context.structuralImpact.push({
+    index: index + 1,
+    sheet: sheet.name,
+    axis,
+    mode,
+    start,
+    count: edit.count,
+    refs: stats.refs ?? 0,
+    removed: stats.removed ?? 0,
+    moved: stats.moved ?? 0,
+    refErrors: stats.refErrors ?? 0,
+    impact: stats.impact ?? {},
+    warnings: stats.warnings ?? [],
+  })
   context.structural++
   context.structuralParts.add(sheet.partName)
   if (stats.parts.length > 0) context.warnings.push(`structural edit touched ${stats.parts.length} package part(s)`)
@@ -514,12 +751,56 @@ function applyFreezeOperation(context, operation, index) {
 function applyAutoFilterOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const { root } = loadSheetRoot(context.workbook, sheet)
-  const range = operation.range === undefined || operation.range === null || operation.range === '' ? null : sheetRange(operation, index)
+  const remove = operation.remove === true
+  const range = remove || operation.range === undefined || operation.range === null || operation.range === ''
+    ? null
+    : sheetRange(operation, index)
   if (applyAutoFilter(root, range)) {
     markDirty(context, sheet, root)
     context.structural++
     context.structuralParts.add(sheet.partName)
+    if (remove || range === null) context.warnings.push(`removed the auto filter on "${sheet.name}"`)
   }
+}
+
+/**
+ * Auto-fit columns whose contents would be clipped (### or truncated text).
+ * Widths come from the native layout heuristic so the operation can be used as
+ * a one-click fix for xlsx_analyze layout findings.
+ */
+function applyAutoFitColumnsOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  let wanted = null
+  if (operation.columns !== undefined) {
+    const selections = parseLineSelection(operation.columns, 'column')
+    wanted = new Set()
+    for (const selection of selections) {
+      for (let column = selection.start; column <= selection.end; column++) wanted.add(column)
+    }
+  }
+  const recommendations = recommendedColumnWidths(context.workbook, sheet, {
+    ...(operation.maxCells === undefined ? {} : { maxCells: operation.maxCells }),
+  })
+  const adjusted = []
+  for (const recommendation of recommendations) {
+    const column = columnToIndex(recommendation.column)
+    if (wanted !== null && !wanted.has(column)) continue
+    const width = Math.min(255, Math.max(0, Math.ceil(Number(recommendation.recommendedWidthChars) * 10) / 10))
+    if (!Number.isFinite(width) || width <= recommendation.currentWidthChars) continue
+    const changed = applyColumns(root, [{ start: column, end: column }], { width })
+    if (changed > 0) {
+      adjusted.push({ column: recommendation.column, from: recommendation.currentWidthChars, to: width })
+    }
+  }
+  if (adjusted.length === 0) {
+    context.warnings.push(`operation ${index + 1}: no columns on "${sheet.name}" needed a wider width`)
+    return
+  }
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+  context.warnings.push(`auto-fit ${adjusted.length} column(s) on "${sheet.name}": ${adjusted.map(entry => `${entry.column} ${entry.from}→${entry.to}`).join(', ')}`)
 }
 
 function applyLayoutOperation(context, operation, index) {
@@ -547,7 +828,13 @@ function applySheetOperation(context, operation, index) {
     return context.workbook.findSheet(operation.name)
   }
   if (action === 'add') {
-    if (typeof operation.name !== 'string') fail('INVALID_OPERATION', `operation ${index + 1}: sheet add needs a name`)
+    if (typeof operation.name !== 'string' || operation.name.trim() === '') {
+      fail(
+        'INVALID_OPERATION',
+        `operation ${index + 1}: sheet add needs a "name" field (example: {"op":"sheet","action":"add","name":"Summary"})${operation.sheet !== undefined ? '; other operations target an existing sheet with "sheet", but sheet add uses "name" for the new sheet' : ''}`,
+        'Use {"op":"sheet","action":"add","name":"NewSheet"}; do not use the "sheet" field for the new sheet name.',
+      )
+    }
     context.workbook.addSheet(operation.name, operation.index)
     context.structural++
     return
@@ -592,6 +879,339 @@ function applyDefineNameOperation(context, operation, index) {
   }
   const outcome = context.workbook.addOrUpdateDefinedName(operation.name, operation.refersTo, localSheetId)
   if (outcome !== 'unchanged') context.structural++
+}
+
+/* ------------------------------------------------------------------ */
+/* data validation / conditional formatting / sheet protection         */
+/* ------------------------------------------------------------------ */
+
+const DATA_VALIDATION_TYPES = new Set(['list', 'whole', 'decimal', 'date', 'time', 'textLength', 'custom', 'any'])
+const DATA_VALIDATION_OPERATORS = new Set([
+  'between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual',
+])
+const DATA_VALIDATION_ERROR_STYLES = new Set(['stop', 'warning', 'information'])
+const CF_TYPES = new Set(['expression', 'cellIs', 'colorScale', 'dataBar', 'iconSet'])
+const CF_CELL_OPERATORS = new Set([
+  'between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual',
+])
+const ICON_SETS = new Set([
+  '3Arrows', '3ArrowsGray', '3Flags', '3TrafficLights1', '3TrafficLights2', '3Signs', '3Symbols', '3Symbols2',
+  '4Arrows', '4ArrowsGray', '4RedToBlack', '4Rating', '4TrafficLights', '5Arrows', '5ArrowsGray', '5Rating', '5Quarters',
+])
+const PROTECTION_FLAGS = [
+  'formatCells', 'formatColumns', 'formatRows', 'insertColumns', 'insertRows', 'insertHyperlinks',
+  'deleteColumns', 'deleteRows', 'sort', 'autoFilter', 'pivotTables',
+  'selectLockedCells', 'selectUnlockedCells', 'objects', 'scenarios',
+]
+const DEFAULT_PROTECTION_ALLOW = new Set(['selectLockedCells', 'selectUnlockedCells', 'sort', 'autoFilter'])
+
+function stripLeadingEquals(text) {
+  const value = String(text).trim()
+  return value.startsWith('=') ? value.slice(1) : value
+}
+
+function applyDataValidationOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const range = sheetRange(operation, index)
+  const sqref = formatRange(range.r1, range.c1, range.r2, range.c2)
+  const type = operation.type ?? 'list'
+  if (!DATA_VALIDATION_TYPES.has(type)) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: unsupported dataValidation type ${JSON.stringify(type)}; expected list, whole, decimal, date, time, textLength, custom or any`)
+  }
+  let formula1 = operation.formula1
+  let formula2 = operation.formula2
+  if (type === 'list' && Array.isArray(operation.list)) {
+    if (operation.list.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation list must contain at least one option`)
+    formula1 = `"${operation.list.map(option => String(option).replaceAll('"', '""')).join(',')}"`
+  }
+  let effectiveOperator
+  if (['whole', 'decimal', 'date', 'time', 'textLength'].includes(type)) {
+    effectiveOperator = operation.operator ?? 'between'
+    if (!DATA_VALIDATION_OPERATORS.has(effectiveOperator)) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: unsupported dataValidation operator ${JSON.stringify(effectiveOperator)}`)
+    }
+  } else if (operation.operator !== undefined) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: operator only applies to whole, decimal, date, time and textLength validations`)
+  }
+  if (type !== 'any' && (typeof formula1 !== 'string' || formula1.trim() === '')) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation type "${type}" needs formula1${type === 'list' ? ' or list (an array of options)' : ''}`)
+  }
+  if (effectiveOperator !== undefined && ['between', 'notBetween'].includes(effectiveOperator)
+    && (typeof formula2 !== 'string' || formula2.trim() === '')) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation operator "${effectiveOperator}" needs formula2`)
+  }
+  if (operation.errorStyle !== undefined && !DATA_VALIDATION_ERROR_STYLES.has(operation.errorStyle)) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: errorStyle must be stop, warning or information`)
+  }
+  const attrs = { type, sqref }
+  if (effectiveOperator !== undefined) attrs.operator = effectiveOperator
+  if (operation.allowBlank !== undefined) attrs.allowBlank = operation.allowBlank ? '1' : '0'
+  const hasPrompt = operation.prompt !== undefined || operation.promptTitle !== undefined
+  if (operation.showInputMessage !== undefined) attrs.showInputMessage = operation.showInputMessage ? '1' : '0'
+  else if (hasPrompt) attrs.showInputMessage = '1'
+  const hasError = operation.error !== undefined || operation.errorTitle !== undefined
+  if (operation.showErrorMessage !== undefined) attrs.showErrorMessage = operation.showErrorMessage ? '1' : '0'
+  else if (hasError) attrs.showErrorMessage = '1'
+  if (operation.promptTitle !== undefined) attrs.promptTitle = String(operation.promptTitle)
+  if (operation.prompt !== undefined) attrs.prompt = String(operation.prompt)
+  if (operation.errorTitle !== undefined) attrs.errorTitle = String(operation.errorTitle)
+  if (operation.error !== undefined) attrs.error = String(operation.error)
+  if (operation.errorStyle !== undefined) attrs.errorStyle = operation.errorStyle
+  const children = []
+  if (typeof formula1 === 'string' && formula1 !== '') children.push(xmlElement('formula1', {}, [xmlTextNode(formula1)]))
+  if (typeof formula2 === 'string' && formula2 !== '') children.push(xmlElement('formula2', {}, [xmlTextNode(formula2)]))
+  const validation = xmlElement('dataValidation', attrs, children)
+
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  markDirty(context, sheet, root)
+  let section = xmlChild(root, 'dataValidations')
+  if (section === undefined) {
+    section = xmlElement('dataValidations')
+    insertWorksheetElement(root, section)
+  }
+  for (const existing of xmlChildren(section, 'dataValidation')) {
+    if (xmlAttr(existing, 'sqref') === sqref) xmlRemoveChild(section, existing)
+  }
+  section.children.push(validation)
+  section.selfClosing = false
+  xmlSetAttr(section, 'count', String(xmlChildren(section, 'dataValidation').length))
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function nextConditionalPriority(root) {
+  let highest = 0
+  for (const group of xmlChildren(root, 'conditionalFormatting')) {
+    for (const rule of xmlChildren(group, 'cfRule')) {
+      const priority = Number(xmlAttr(rule, 'priority') ?? 0)
+      if (Number.isFinite(priority) && priority > highest) highest = priority
+    }
+  }
+  return highest + 1
+}
+
+function applyConditionalFormatOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const range = sheetRange(operation, index)
+  const sqref = formatRange(range.r1, range.c1, range.r2, range.c2)
+  const type = operation.type
+  if (!CF_TYPES.has(type)) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat type must be expression, cellIs, colorScale, dataBar or iconSet`)
+  }
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  markDirty(context, sheet, root)
+  const priority = Number.isInteger(operation.priority) && operation.priority > 0
+    ? operation.priority
+    : nextConditionalPriority(root)
+  const ruleAttrs = { type, priority: String(priority) }
+  if (operation.stopIfTrue === true) ruleAttrs.stopIfTrue = '1'
+  const ruleChildren = []
+  if (type === 'expression' || type === 'cellIs') {
+    if (typeof operation.formula1 !== 'string' || operation.formula1.trim() === '') {
+      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat ${type} needs formula1`)
+    }
+    if (operation.style === undefined) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat ${type} needs style, such as {"color":"#006100","bgColor":"#C6EFCE"}`, 'Pass a differential style with font color/bold or bgColor.')
+    }
+    const dxfId = context.styles.resolveDxf(requireStyleObject(operation.style))
+    ruleAttrs.dxfId = String(dxfId)
+    if (type === 'cellIs') {
+      const operator = operation.operator ?? 'equal'
+      if (!CF_CELL_OPERATORS.has(operator)) {
+        fail('INVALID_OPERATION', `operation ${index + 1}: unsupported conditionalFormat cellIs operator ${JSON.stringify(operator)}`)
+      }
+      ruleAttrs.operator = operator
+      if (['between', 'notBetween'].includes(operator)
+        && (typeof operation.formula2 !== 'string' || operation.formula2.trim() === '')) {
+        fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat operator "${operator}" needs formula2`)
+      }
+    }
+    ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(stripLeadingEquals(operation.formula1))]))
+    if (type === 'cellIs' && typeof operation.formula2 === 'string' && operation.formula2.trim() !== '') {
+      ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(stripLeadingEquals(operation.formula2))]))
+    }
+  } else if (type === 'colorScale') {
+    const colors = operation.colors
+    if (!Array.isArray(colors) || (colors.length !== 2 && colors.length !== 3)) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat colorScale needs colors with two or three color strings`)
+    }
+    const thresholds = colors.length === 2
+      ? [xmlElement('cfvo', { type: 'min' }), xmlElement('cfvo', { type: 'max' })]
+      : [xmlElement('cfvo', { type: 'min' }), xmlElement('cfvo', { type: 'percent', val: '50' }), xmlElement('cfvo', { type: 'max' })]
+    const palette = colors.map(color => xmlElement('color', colorAttributes(String(color))))
+    ruleChildren.push(xmlElement('colorScale', {}, [...thresholds, ...palette]))
+  } else if (type === 'dataBar') {
+    const colors = Array.isArray(operation.colors) ? operation.colors : operation.color !== undefined ? [operation.color] : ['#638EC6']
+    if (colors.length !== 1) fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat dataBar needs one color`)
+    ruleChildren.push(xmlElement('dataBar', operation.showValue === false ? { showValue: '0' } : {}, [
+      xmlElement('cfvo', { type: 'min' }),
+      xmlElement('cfvo', { type: 'max' }),
+      xmlElement('color', colorAttributes(String(colors[0]))),
+    ]))
+  } else if (type === 'iconSet') {
+    const iconSet = operation.iconSet ?? '3TrafficLights1'
+    if (!ICON_SETS.has(iconSet)) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: unsupported iconSet ${JSON.stringify(iconSet)}`)
+    }
+    const levels = Number(iconSet[0])
+    const thresholds = []
+    for (let level = 0; level < levels; level++) {
+      thresholds.push(xmlElement('cfvo', { type: 'percent', val: String(Math.round((level * 100) / levels)) }))
+    }
+    ruleChildren.push(xmlElement('iconSet', { iconSet }, thresholds))
+  }
+  const rule = xmlElement('cfRule', ruleAttrs, ruleChildren)
+  let group
+  for (const existing of xmlChildren(root, 'conditionalFormatting')) {
+    if (xmlAttr(existing, 'sqref') === sqref) { group = existing; break }
+  }
+  if (group === undefined) {
+    group = xmlElement('conditionalFormatting', { sqref }, [rule])
+    insertWorksheetElement(root, group)
+  } else {
+    group.children.push(rule)
+    group.selfClosing = false
+  }
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function legacyProtectionHash(password) {
+  const text = String(password).slice(0, 15)
+  let hash = 0
+  for (let position = text.length - 1; position >= 0; position--) {
+    hash = ((hash >> 14) & 0x01) | ((hash << 1) & 0x7fff)
+    hash ^= text.charCodeAt(position)
+  }
+  hash = ((hash >> 14) & 0x01) | ((hash << 1) & 0x7fff)
+  hash ^= text.length
+  hash ^= 0xCE4B
+  return hash.toString(16).toUpperCase().padStart(4, '0')
+}
+
+function applyProtectOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const existing = xmlChild(root, 'sheetProtection')
+  if (operation.enabled === false || operation.remove === true) {
+    if (existing !== undefined) {
+      xmlRemoveChild(root, existing)
+      markDirty(context, sheet, root)
+      context.structural++
+      context.structuralParts.add(sheet.partName)
+    }
+    return
+  }
+  const allow = new Set(DEFAULT_PROTECTION_ALLOW)
+  if (operation.allow !== undefined) {
+    if (!Array.isArray(operation.allow)) fail('INVALID_OPERATION', `operation ${index + 1}: protect allow must be an array of permission names`)
+    allow.clear()
+    for (const flag of operation.allow) {
+      if (!PROTECTION_FLAGS.includes(flag)) {
+        fail('INVALID_OPERATION', `operation ${index + 1}: unknown protect permission ${JSON.stringify(flag)}; allowed: ${PROTECTION_FLAGS.join(', ')}`)
+      }
+      allow.add(flag)
+    }
+  }
+  if (operation.password !== undefined && typeof operation.password !== 'string') {
+    fail('INVALID_OPERATION', `operation ${index + 1}: protect password must be a string`)
+  }
+  const attrs = { sheet: '1' }
+  for (const flag of PROTECTION_FLAGS) attrs[flag] = allow.has(flag) ? '0' : '1'
+  if (typeof operation.password === 'string' && operation.password !== '') attrs.password = legacyProtectionHash(operation.password)
+  if (existing !== undefined) xmlRemoveChild(root, existing)
+  insertWorksheetElement(root, xmlElement('sheetProtection', attrs))
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function applyHyperlinkOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  if (typeof operation.ref !== 'string' || operation.ref.trim() === '') {
+    fail('INVALID_OPERATION', `operation ${index + 1}: hyperlink needs ref (a cell reference such as A1)`)
+  }
+  const parsed = parseCellRef(operation.ref)
+  const reference = formatCellRef(parsed.row, parsed.col)
+  const url = operation.url === undefined ? undefined : String(operation.url)
+  const location = operation.location === undefined ? undefined : String(operation.location)
+  if ((url === undefined || url === '') && (location === undefined || location === '')) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: hyperlink needs url (external link) or location (internal reference such as '目录'!A1)`)
+  }
+  if (url !== undefined && url !== '' && location !== undefined && location !== '') {
+    fail('INVALID_OPERATION', `operation ${index + 1}: hyperlink takes url or location, not both`)
+  }
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  markDirty(context, sheet, root)
+  let section = xmlChild(root, 'hyperlinks')
+  if (section === undefined) {
+    section = xmlElement('hyperlinks')
+    insertWorksheetElement(root, section)
+  }
+  for (const existing of xmlChildren(section, 'hyperlink')) {
+    if (xmlAttr(existing, 'ref') !== reference) continue
+    const relationAttribute = existing.attrs.find(attribute => attribute.name.endsWith(':id'))
+    if (relationAttribute !== undefined) context.workbook.removeRelationship(sheet.partName, relationAttribute.value)
+    xmlRemoveChild(section, existing)
+  }
+  const attrs = { ref: reference }
+  if (url !== undefined && url !== '') {
+    const relationId = context.workbook.nextRelationshipId(sheet.partName)
+    context.workbook.addRelationship(
+      sheet.partName, relationId,
+      'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
+      url, true,
+    )
+    attrs['r:id'] = relationId
+  } else if (location !== undefined) {
+    attrs.location = location
+  }
+  if (operation.display !== undefined) attrs.display = String(operation.display)
+  if (operation.tooltip !== undefined) attrs.tooltip = String(operation.tooltip)
+  section.children.push(xmlElement('hyperlink', attrs))
+  section.selfClosing = false
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function applyCommentOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const outcome = applyComments(context.workbook, sheet, root, operation)
+  if (!outcome.changed) return
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function applyPageSetupOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const outcome = applyPageSetup(context.workbook, sheet, root, operation)
+  if (!outcome.changed) return
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function applyChartOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const outcome = applyChart(context.workbook, sheet, root, operation)
+  if (!outcome.changed) return
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
+function applySparklineOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const outcome = applySparkline(context.workbook, sheet, root, operation)
+  if (!outcome.changed) return
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
 }
 
 /* ------------------------------------------------------------------ */
@@ -671,6 +1291,55 @@ function applyAppendOperation(context, operation, index) {
   }
   context.warnings.push(`appended ${rows.length} row(s) at row ${startRow}`)
   context.structural++
+}
+
+/**
+ * Fill the first row (fillDown) or first column (fillRight) of a range across
+ * the rest of the range. Formulas are translated with relative A1 references,
+ * matching Excel's drag-fill semantics.
+ */
+function applyFillOperation(context, operation, index, direction) {
+  const sheet = sheetFor(context, operation, index)
+  const range = sheetRange(operation, index)
+  if (direction === 'down' && range.r2 <= range.r1) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: fillDown needs a range spanning at least two rows`)
+  }
+  if (direction === 'right' && range.c2 <= range.c1) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: fillRight needs a range spanning at least two columns`)
+  }
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  markDirty(context, sheet, root)
+  const indexer = new SheetIndex(root)
+  const fillTarget = (sourceRef, sourceRow, sourceCol, targetRow, targetCol) => {
+    const sourceCell = indexer.cell(sourceRef)
+    if (sourceCell === undefined) return
+    const snapshot = readCellSnapshot(context.workbook, sourceCell)
+    const hasFormula = snapshot.formula !== undefined && snapshot.formula !== ''
+    const hasValue = snapshot.value !== null && snapshot.value !== undefined
+    if (!hasFormula && !hasValue && snapshot.style === 0) return
+    const reference = formatCellRef(targetRow, targetCol)
+    writeCell(context, sheet, root, indexer, reference, {
+      ...(hasFormula
+        ? { formula: translateFormula(snapshot.formula, { row: sourceRow, col: sourceCol }, { row: targetRow, col: targetCol }) }
+        : hasValue ? { value: snapshot.value } : {}),
+      exactStyle: snapshot.style,
+    })
+  }
+  if (direction === 'down') {
+    for (let column = range.c1; column <= range.c2; column++) {
+      const sourceRef = formatCellRef(range.r1, column)
+      for (let row = range.r1 + 1; row <= range.r2; row++) {
+        fillTarget(sourceRef, range.r1, column, row, column)
+      }
+    }
+  } else {
+    for (let row = range.r1; row <= range.r2; row++) {
+      const sourceRef = formatCellRef(row, range.c1)
+      for (let column = range.c1 + 1; column <= range.c2; column++) {
+        fillTarget(sourceRef, row, range.c1, row, column)
+      }
+    }
+  }
 }
 
 function matrix2D(value, label) {
@@ -983,7 +1652,34 @@ export function planEdit(request) {
   }
   const featuresBefore = workbook.featureCounts()
   const applied = applyOperations(workbook, request.operations, { recalc: request.recalc !== false })
-  if (applied.changes.length === 0 && applied.structural === 0) {
+  const calcRequest = normalizeRecalculateSheets(workbook, request)
+  const hasChanges = applied.changes.length > 0 || applied.structural > 0
+  const checkRequested = request.formulaLint === true || (request.sampleCheck !== undefined && request.sampleCheck !== false) || request.dependencyCheck === true
+  const shouldEvaluate = calcRequest.explicit || applied.formulasWritten > 0 || (hasChanges && checkRequested)
+  const sharedOutput = {
+    applied: false,
+    executedOperations: applied.executedOperations,
+    warnings: applied.warnings,
+    ...(applied.dateConversions.length > 0 ? { dateValues: applied.dateConversions.slice(0, 50), dateValueCount: applied.dateConversions.length } : {}),
+    ...(applied.structuralImpact.length > 0 ? {
+      structuralImpact: applied.structuralImpact,
+      refErrors: applied.structuralImpact.reduce((total, entry) => total + (entry.refErrors ?? 0), 0),
+    } : {}),
+  }
+  const changedNames = [...new Set(applied.changes
+    .map(change => workbook.listSheets().find(item => item.partName === change.partName)?.name)
+    .filter(Boolean))]
+  const allSheetNames = workbook.listSheets().filter(sheet => sheet.kind === 'worksheet').map(sheet => sheet.name)
+  const targetSheetNames = (() => {
+    if (calcRequest.all) return allSheetNames
+    const names = new Set(calcRequest.names)
+    if (applied.formulasWritten > 0 || checkRequested) {
+      for (const name of changedNames) names.add(name)
+    }
+    if (names.size > 0) return [...names]
+    return changedNames.length > 0 ? changedNames : allSheetNames
+  })()
+  if (!hasChanges && !shouldEvaluate) {
     return {
       unchanged: true,
       result: {
@@ -991,22 +1687,68 @@ export function planEdit(request) {
         backup: null, changes: { cells: 0, formulas: 0, styles: 0, structural: 0, operations: request.operations.length },
         diff: [], warnings: applied.warnings, featuresBefore, featuresAfter: featuresBefore,
         unchanged: true,
+        ...sharedOutput,
+        ...(checkRequested ? { formulaLint: { ok: true, issues: [], issueCount: 0 }, dependencyCheck: { ok: true, formulas: [], unsupportedFunctions: [], parseErrors: [] } } : {}),
       },
     }
   }
-  const saved = workbook.save()
-  const reopened = validatePackage(saved.buffer, applied.changes.map(change => change.partName))
-  validateChanges(reopened, applied.changes)
-  const featuresAfter = reopened.featureCounts()
-  for (const key of ['charts', 'images', 'pivotTables', 'tables', 'comments', 'definedNames']) {
-    if ((featuresAfter[key] ?? 0) < (featuresBefore[key] ?? 0)) {
-      applied.warnings.push(`${key} decreased from ${featuresBefore[key]} to ${featuresAfter[key]} after this edit`)
+
+  let saved
+  let reopened
+  if (hasChanges) {
+    saved = workbook.save()
+    reopened = validatePackage(saved.buffer, applied.changes.map(change => change.partName))
+    validateChanges(reopened, applied.changes)
+    const featuresAfter = reopened.featureCounts()
+    for (const key of ['charts', 'images', 'pivotTables', 'tables', 'comments', 'definedNames']) {
+      if ((featuresAfter[key] ?? 0) < (featuresBefore[key] ?? 0)) {
+        applied.warnings.push(`${key} decreased from ${featuresBefore[key]} to ${featuresAfter[key]} after this edit`)
+      }
+    }
+    if (workbook.strict) applied.warnings.push('Strict Open XML workbook: structural edits may not be accepted by every editor.')
+    if (workbook.hasMacros) applied.warnings.push('The VBA project was preserved byte for byte.')
+    if (featuresBefore.charts > 0 || featuresBefore.pivotTables > 0) {
+      applied.warnings.push('Charts and pivot tables are preserved but not recalculated; refresh them in Excel/WPS if the edited data feeds them.')
+    }
+  } else {
+    reopened = workbook
+  }
+
+  let evaluated
+  if (shouldEvaluate) {
+    // Explicit calculations never silently truncate at the default 200k-cell
+    // scan guard: evaluate the whole requested scope so caches are reliable.
+    evaluated = evaluateWorkbook(reopened, {
+      sheets: targetSheetNames,
+      maxCells: Number.MAX_SAFE_INTEGER,
+    })
+  }
+  let cache = null
+  if (calcRequest.explicit && evaluated !== undefined) {
+    cache = persistCalculatedCaches(reopened, evaluated)
+    if (cache.cached > 0) {
+      // The cache write intentionally changes the edited cells again, so the
+      // package is re-saved and re-opened without re-checking the old
+      // "formula written, no cache yet" snapshots.
+      const cachedSaved = reopened.save()
+      saved = cachedSaved
+      reopened = validatePackage(cachedSaved.buffer, hasChanges ? applied.changes.map(change => change.partName) : [])
     }
   }
-  if (workbook.strict) applied.warnings.push('Strict Open XML workbook: structural edits may not be accepted by every editor.')
-  if (workbook.hasMacros) applied.warnings.push('The VBA project was preserved byte for byte.')
-  if (featuresBefore.charts > 0 || featuresBefore.pivotTables > 0) {
-    applied.warnings.push('Charts and pivot tables are preserved but not recalculated; refresh them in Excel/WPS if the edited data feeds them.')
+
+  if (!hasChanges && (cache === null || cache.cached === 0)) {
+    const result = {
+      ok: true, dryRun: false, path: filePath, version, bytes: buffer.length,
+      backup: null, changes: { cells: 0, formulas: 0, styles: 0, structural: 0, operations: request.operations.length },
+      diff: [], warnings: applied.warnings, featuresBefore, featuresAfter: featuresBefore,
+      unchanged: true,
+      ...sharedOutput,
+    }
+    if (evaluated !== undefined) {
+      result.calculation = summarizeEvaluation(reopened, evaluated, cache, targetSheetNames)
+    }
+    attachFormulaChecks(result, reopened, request, evaluated, applied, workbook)
+    return { unchanged: true, result, reopened }
   }
 
   const newVersion = versionOf(saved.buffer)
@@ -1035,12 +1777,162 @@ export function planEdit(request) {
     diff,
     warnings: applied.warnings,
     featuresBefore,
-    featuresAfter,
+    featuresAfter: reusedFeaturesAfter(reopened, featuresBefore, hasChanges),
+    ...sharedOutput,
   }
-  if (request.calculate === true || applied.formulasWritten > 0) {
-    result.calculation = summarizeCalculation(reopened, applied.changes)
+  if (evaluated !== undefined) {
+    result.calculation = summarizeEvaluation(reopened, evaluated, cache, targetSheetNames)
   }
+  attachFormulaChecks(result, reopened, request, evaluated, applied, workbook)
   return { unchanged: false, result, savedBuffer: saved.buffer, reopened, applied }
+}
+
+/** Resolve calculateAll / recalculateSheets / calculate into target sheets. */
+function normalizeRecalculateSheets(workbook, request) {
+  const allNames = workbook.listSheets().filter(sheet => sheet.kind === 'worksheet').map(sheet => sheet.name)
+  const explicit = request.calculate === true || request.calculateAll === true || request.recalculateSheets !== undefined
+  let all = request.calculateAll === true
+  const wanted = []
+  if (request.recalculateSheets !== undefined) {
+    if (!Array.isArray(request.recalculateSheets) || request.recalculateSheets.length === 0) {
+      fail('INVALID_ARGUMENT', 'recalculateSheets must be a non-empty array of worksheet names, or ["all"]')
+    }
+    for (const item of request.recalculateSheets) {
+      if (typeof item !== 'string' || item.trim() === '') {
+        fail('INVALID_ARGUMENT', 'recalculateSheets entries must be non-empty worksheet names or "all"')
+      }
+      if (item.trim().toLowerCase() === 'all') {
+        all = true
+        continue
+      }
+      const sheet = workbook.findSheet(item)
+      if (sheet.kind !== 'worksheet') fail('SHEET_NOT_WORKSHEET', `sheet "${sheet.name}" is a ${sheet.kind}, not a cell worksheet`)
+      wanted.push(sheet.name)
+    }
+  }
+  if (all) return { explicit, all: true, names: allNames }
+  return { explicit, all: false, names: [...new Set(wanted)] }
+}
+
+function reusedFeaturesAfter(workbook, featuresBefore, hasChanges) {
+  if (!hasChanges) return featuresBefore
+  return workbook.featureCounts()
+}
+
+function countFormulaCells(workbook, sheet) {
+  const xml = workbook.sheetText(sheet)
+  const range = usedRange(xml)
+  if (range === null || range === undefined || range.r2 < range.r1 || range.c2 < range.c1 || range.r2 === 0) return 0
+  const scan = scanSheetCells(xml, range, workbook.getSharedStrings())
+  let count = 0
+  for (const cell of scan.cells.values()) {
+    if (typeof cell.formula === 'string' && cell.formula !== '') count++
+  }
+  return count
+}
+
+/**
+ * Optionally report formula compatibility / sampled recalculation / dependency
+ * analysis for the edited formulas.
+ */
+function attachFormulaChecks(result, workbook, request, evaluated, applied, originalWorkbook) {
+  const nameOfPart = partName => originalWorkbook.listSheets().find(item => item.partName === partName)?.name ?? partName
+  const written = applied.changes
+    .filter(change => change.after.formula !== undefined && change.after.formula !== change.before.formula)
+    .map(change => ({ sheet: nameOfPart(change.partName), ref: change.ref, formula: `=${change.after.formula}` }))
+  const writtenKey = new Set(written.map(entry => `${entry.sheet}\u0000${entry.ref}`))
+  if (request.formulaLint === true) {
+    const unsupported = evaluated?.unsupported ?? []
+    const issues = unsupported
+      .filter(entry => written.length === 0 || writtenKey.has(`${entry.sheet}\u0000${entry.ref}`))
+      .map(entry => ({ sheet: entry.sheet, ref: entry.ref, formula: entry.formula, reason: entry.reason }))
+    const unsupportedFunctions = [...new Set(issues
+      .map(entry => /^unknown function (.+)$/u.exec(entry.reason)?.[1])
+      .filter(Boolean))]
+    result.formulaLint = {
+      ok: issues.length === 0,
+      checked: written.length,
+      issueCount: issues.length,
+      issues: issues.slice(0, 100),
+      unsupportedFunctions,
+      note: 'Static compatibility lint against the built-in evaluator; formulas using unsupported functions require engine:"office" or Excel/WPS.',
+    }
+  }
+  if (request.sampleCheck !== undefined && request.sampleCheck !== false) {
+    const raw = request.sampleCheck
+    const limit = raw === true ? 20 : Math.max(1, Math.min(1000, Number.isFinite(Number(raw)) ? Math.trunc(Number(raw)) : 20))
+    const calculated = evaluated?.calculated ?? []
+    const unsupported = evaluated?.unsupported ?? []
+    const scopedCalculated = written.length > 0
+      ? calculated.filter(entry => writtenKey.has(`${entry.sheet}\u0000${entry.ref}`))
+      : calculated
+    const issues = []
+    for (const entry of scopedCalculated) {
+      if (entry.value !== null && typeof entry.value === 'object' && typeof entry.value.error === 'string') {
+        issues.push({ sheet: entry.sheet, ref: entry.ref, formula: entry.formula, value: entry.value, reason: 'formula evaluated to an error' })
+      }
+    }
+    for (const entry of unsupported) {
+      if (written.length === 0 || writtenKey.has(`${entry.sheet}\u0000${entry.ref}`)) {
+        issues.push({ sheet: entry.sheet, ref: entry.ref, formula: entry.formula, reason: entry.reason })
+      }
+    }
+    result.sampleCheck = {
+      ok: issues.length === 0,
+      limit,
+      checked: Math.min(limit, scopedCalculated.length),
+      issues: issues.slice(0, limit),
+      issueCount: issues.length,
+      samples: scopedCalculated.slice(0, limit).map(entry => ({ sheet: entry.sheet, ref: entry.ref, formula: entry.formula, value: entry.value })),
+    }
+  }
+  if (request.dependencyCheck === true) {
+    const supported = new Set(supportedFunctions())
+    const formulas = []
+    const unsupportedFunctions = new Set()
+    const parseErrors = []
+    let truncated = false
+    const sheets = [...new Set((written.length > 0 ? written.map(entry => entry.sheet) : (evaluated?.calculated ?? []).map(entry => entry.sheet)))]
+    for (const sheetName of sheets) {
+      try {
+        const analysis = analyzeWorkbook(workbook, {
+          sheet: sheetName,
+          include: ['dependencies'],
+          maxEntries: 5000,
+          maxCells: 2_000_000,
+        })
+        const deps = analysis.dependencies ?? {}
+        if (deps.formulasTruncated === true) truncated = true
+        for (const entry of deps.formulas ?? []) {
+          if (written.length > 0 && !writtenKey.has(`${entry.sheet}\u0000${entry.ref}`)) continue
+          const badFunctions = (entry.functions ?? []).filter(name => !supported.has(name))
+          for (const name of badFunctions) unsupportedFunctions.add(name)
+          formulas.push({
+            sheet: entry.sheet,
+            ref: entry.ref,
+            formula: entry.formula,
+            references: entry.references ?? [],
+            functions: entry.functions ?? [],
+            ...(badFunctions.length > 0 ? { unsupportedFunctions: badFunctions } : {}),
+          })
+        }
+        for (const error of deps.parseErrors ?? []) {
+          if (written.length > 0 && !writtenKey.has(`${error.sheet}\u0000${error.ref}`)) continue
+          parseErrors.push(error)
+        }
+      } catch (error) {
+        parseErrors.push({ sheet: sheetName, reason: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    result.dependencyCheck = {
+      ok: parseErrors.length === 0 && unsupportedFunctions.size === 0,
+      formulas: formulas.slice(0, 200),
+      formulaCount: formulas.length,
+      truncated: truncated || formulas.length > 200,
+      unsupportedFunctions: [...unsupportedFunctions].sort(),
+      parseErrors: parseErrors.slice(0, 100),
+    }
+  }
 }
 
 /**
@@ -1072,9 +1964,15 @@ export async function performEdit(request) {
       version,
       recalc: request.recalc,
       calculate: request.calculate,
+      calculateAll: request.calculateAll,
+      recalculateSheets: request.recalculateSheets,
+      formulaLint: request.formulaLint,
+      sampleCheck: request.sampleCheck,
+      dependencyCheck: request.dependencyCheck,
     })
     const result = planned.result
     result.dryRun = request.dryRun === true
+    result.applied = false
     result.previousVersion = version
     if (planned.unchanged) return result
     if (request.dryRun === true) {
@@ -1121,7 +2019,12 @@ export async function performEdit(request) {
         fail('WRITE_VERIFY_FAILED', `the written file hash does not match (expected ${versionOf(planned.savedBuffer)}, got ${versionOf(committed)})`)
       }
       const reopenedCommitted = validatePackage(committed, [...planned.applied.changes.map(change => change.sheet)])
-      validateChanges(reopenedCommitted, planned.applied.changes)
+      // When calculate:true persisted caches, the changed formula cells now
+      // legitimately carry a <v> that the pre-calculation snapshots did not
+      // expect. The un-cached package was already validated inside planEdit.
+      if ((planned.result.calculation?.cached ?? 0) === 0) {
+        validateChanges(reopenedCommitted, planned.applied.changes)
+      }
     } catch (error) {
       await writeFileAtomic(filePath, buffer)
       if (backupRecord !== null) await removeBackup(backupRecord.path)
@@ -1129,6 +2032,7 @@ export async function performEdit(request) {
     }
     result.backup = backupRecord?.path ?? null
     result.fileStat = { bytes: planned.savedBuffer.length, mode: stat.mode & 0o777 }
+    result.applied = true
     return result
   })
 }
@@ -1205,16 +2109,51 @@ export async function writeConvertedResult(request) {
   })
 }
 
-/**
- * Evaluate the formulas that live on the edited sheets so the caller learns
- * whether the workbook still agrees with itself.
- * @param {import('./workbook.js').Workbook} workbook
- * @param {any[]} changes
- */
-function summarizeCalculation(workbook, changes) {
-  const names = [...new Set(changes.map(change => workbook.listSheets().find(item => item.partName === change.partName)?.name).filter(Boolean))]
-  const sheetNames = names.length > 0 ? names : workbook.listSheets().map(sheet => sheet.name)
-  const evaluated = evaluateWorkbook(workbook, { sheets: sheetNames })
+function summarizeEvaluation(workbook, evaluated, cache, targetSheetNames = []) {
+  const buckets = new Map()
+  const bucket = name => {
+    let entry = buckets.get(name)
+    if (entry === undefined) {
+      entry = { calculated: 0, unsupported: 0, mismatch: 0, errors: 0 }
+      buckets.set(name, entry)
+    }
+    return entry
+  }
+  for (const name of targetSheetNames) bucket(name)
+  for (const entry of evaluated.calculated) {
+    const target = bucket(entry.sheet)
+    target.calculated++
+    if (entry.value !== null && typeof entry.value === 'object' && typeof entry.value.error === 'string') target.errors++
+  }
+  for (const entry of evaluated.unsupported) bucket(entry.sheet).unsupported++
+  for (const entry of evaluated.mismatch) bucket(entry.sheet).mismatch++
+  const sheets = []
+  for (const [name, stats] of buckets) {
+    const sheet = workbook.listSheets().find(item => item.name === name && item.kind === 'worksheet')
+    let total = 0
+    if (sheet !== undefined) {
+      try {
+        total = countFormulaCells(workbook, sheet)
+      } catch {
+        total = stats.calculated + stats.unsupported
+      }
+    }
+    const checked = stats.calculated + stats.unsupported
+    const cacheInfo = cache?.sheets?.[name] ?? { cached: 0, skipped: 0 }
+    const skipped = Math.max(0, total - checked) + (cacheInfo.skipped ?? 0)
+    sheets.push({
+      sheet: name,
+      total,
+      checked,
+      calculated: stats.calculated,
+      cached: cacheInfo.cached ?? 0,
+      skipped,
+      failed: stats.unsupported,
+      unsupported: stats.unsupported,
+      errors: stats.errors,
+      mismatch: stats.mismatch,
+    })
+  }
   return {
     checked: evaluated.checked,
     calculated: evaluated.calculated.slice(0, 200).map(entry => ({ sheet: entry.sheet, ref: entry.ref, value: entry.value })),
@@ -1224,7 +2163,64 @@ function summarizeCalculation(workbook, changes) {
     unsupported: evaluated.unsupported.slice(0, 20),
     unsupportedCount: evaluated.unsupported.length,
     truncated: evaluated.truncated,
+    ...(cache === null ? {} : { cached: cache.cached, cacheSkipped: cache.skipped }),
+    sheets,
   }
+}
+
+/**
+ * Persist the computed value of evaluated formulas as OOXML cached results.
+ * Only cells the built-in engine actually calculated are written; unsupported,
+ * circular and uncomputed cells keep whatever cache they had.
+ * @param {import('./workbook.js').Workbook} workbook
+ * @param {ReturnType<typeof evaluateWorkbook>} evaluated
+ */
+export function persistCalculatedCaches(workbook, evaluated) {
+  const grouped = new Map()
+  const sheetStats = {}
+  const bucket = name => (sheetStats[name] ??= { cached: 0, skipped: 0 })
+  for (const entry of evaluated.calculated) {
+    bucket(entry.sheet)
+    if (entry.value === null || entry.value === undefined) {
+      sheetStats[entry.sheet].skipped += 1
+      continue
+    }
+    if (!grouped.has(entry.sheet)) grouped.set(entry.sheet, [])
+    grouped.get(entry.sheet).push(entry)
+  }
+  let cached = 0
+  let skipped = 0
+  for (const [sheetName, entries] of grouped) {
+    const sheet = workbook.listSheets().find(item => item.name === sheetName && item.kind === 'worksheet')
+    if (sheet === undefined) {
+      skipped += entries.length
+      bucket(sheetName).skipped += entries.length
+      continue
+    }
+    let root
+    try {
+      ({ root } = loadSheetRoot(workbook, sheet))
+    } catch {
+      skipped += entries.length
+      bucket(sheetName).skipped += entries.length
+      continue
+    }
+    const indexer = new SheetIndex(root)
+    let touched = false
+    for (const entry of entries) {
+      const cell = indexer.cell(entry.ref)
+      if (cell === undefined || !setCellCachedValue(cell, entry.value)) {
+        skipped++
+        sheetStats[sheetName].skipped += 1
+        continue
+      }
+      cached++
+      sheetStats[sheetName].cached += 1
+      touched = true
+    }
+    if (touched) workbook.markSheetDirty(sheet, root)
+  }
+  return { cached, skipped, sheets: sheetStats }
 }
 
 /**
@@ -1353,9 +2349,20 @@ function validateChanges(workbook, changes) {
     if (sheet === undefined || sheet.kind !== 'worksheet') continue
     const xml = workbook.sheetText(sheet)
     const sharedStrings = workbook.getSharedStrings()
+    // Re-open validation must be linear in the number of changed cells. Scan
+    // the edited range once per sheet and check every changed cell against
+    // that single scan instead of re-scanning the whole worksheet per cell.
+    let r1 = Infinity, c1 = Infinity, r2 = 0, c2 = 0
     for (const record of records) {
       const range = parseRange(record.ref)
-      const scan = scanSheetCells(xml, range, sharedStrings)
+      r1 = Math.min(r1, range.r1)
+      c1 = Math.min(c1, range.c1)
+      r2 = Math.max(r2, range.r2)
+      c2 = Math.max(c2, range.c2)
+    }
+    if (!Number.isFinite(r1)) continue
+    const scan = scanSheetCells(xml, { r1, c1, r2, c2 }, sharedStrings)
+    for (const record of records) {
       const cell = scan.cells.get(record.ref)
       const actual = cell === undefined
         ? { value: null, formula: undefined, style: 0 }
