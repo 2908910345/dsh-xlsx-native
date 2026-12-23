@@ -228,7 +228,26 @@ export function readWorkbookRange(workbook, args, file) {
   }
   if (include.has('layout')) {
     const layout = readLayout(xml, range)
-    if (Object.keys(layout).length > 0) result.layout = layout
+    if (Object.keys(layout).length > 0) {
+      result.layout = layout
+      // Dimension-level styles are referenced by layout (columns[X].style /
+      // rows[N].style) but not by any cell style id. Include their definitions
+      // so clients can inspect a column/row style without guessing its index.
+      const referencedStyles = new Set()
+      for (const entry of Object.values(layout.columns ?? {})) {
+        if (Number.isInteger(entry.style)) referencedStyles.add(entry.style)
+      }
+      for (const entry of Object.values(layout.rows ?? {})) {
+        if (Number.isInteger(entry.style)) referencedStyles.add(entry.style)
+      }
+      for (const styleIndex of referencedStyles) {
+        const key = String(styleIndex)
+        if (styleDefs[key] !== undefined) continue
+        const description = styles.describe(styleIndex, args.styleDetail === 'full' ? 'full' : 'compact')
+        styleDefs[key] = description ?? {}
+      }
+      if (Object.keys(styleDefs).length > 0) result.styleDefs = styleDefs
+    }
   }
   if (include.has('pageSetup')) {
     result.pageSetup = readPageSetup(workbook, sheet)

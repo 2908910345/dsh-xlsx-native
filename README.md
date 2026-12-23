@@ -32,7 +32,7 @@ An explicit user request for a Python workflow still wins. This is a prompt-leve
 | `xlsx_inspect` | Workbook overview: sheets and visibility, used ranges, tables, charts, images, comments, sparklines, validations, conditional formats, defined names, style palette, warnings, version token. Read-only. |
 | `xlsx_read` | Read one range: 2D values, sparse formulas, deduplicated styles, date typing, merges, layout (freeze/filter/row heights/column widths), optionally validation, comments, hyperlinks, tables, conditional formats and page setup (print settings, margins, headers/footers, print area/titles, manual breaks). Read-only. |
 | `xlsx_create` | Create a new `.xlsx`: blank workbook, multiple sheets, or a byte-identical template copy; optionally populate headers, formulas, styles, widths, freeze, filter, tables and defined names in the same call. |
-| `xlsx_edit` | Apply a batch of operations in one transaction: values, formulas, styles, clears, merges, columns, rows, insert/delete rows and columns, append, sort, dedupe, find/replace, freeze, auto filter, layout, worksheet add/rename/delete/move/duplicate, defined names, data validation, conditional formatting, protection, hyperlinks, comments, page setup, charts and sparklines. |
+| `xlsx_edit` | Apply a batch of operations in one transaction: values, formulas, styles, clears, merges, columns, rows, insert/delete rows and columns, append, sort, dedupe, find/replace, freeze, auto filter, layout, worksheet add/rename/delete/move/duplicate, defined names, data validation, conditional formatting, protection, hyperlinks, comments, page setup, charts, sparklines, `autoFitColumns` and `autoFitRows`. Successful writes return a compact `layoutReview` by default. |
 | `xlsx_job` | Poll or wait for a background `xlsx_edit`/`xlsx_batch` job that exceeded its wait threshold; returns the final version and change summary. |
 | `xlsx_calc` | Evaluate the workbook's formulas and compare them with the cached values: `calculated`, `mismatch`, `unsupported`. `engine: "builtin"` uses the in-process formula engine (including ROW/ROWS/COLUMN/COLUMNS, EDATE/EOMONTH/DATEDIF and SUMPRODUCT); `engine: "office"` recalculates an in-memory copy with the Host LibreOffice engine, covering formulas beyond that subset. Read-only. |
 | `xlsx_backup` | List automatic backups for a workbook or restore one (the current file is backed up again before restoring). The Client card offers a one-click restore through the `/xlsx-rollback` command. |
@@ -166,8 +166,8 @@ The edit returns:
 | `style` | `sheet?`, `range`, `style`, `mode?` | `merge` (default) keeps existing properties; `replace` starts from the default format. |
 | `clear` | `sheet?`, `range`, `what?` | `content`, `style` or `all`. |
 | `merge` / `unmerge` | `sheet?`, `range` | Overlapping merges are rejected; unmerging a missing range is an error. |
-| `column` | `sheet?`, `columns`, `width?`, `hidden?`, `style?` | Columns accept `"A:C"`, `"A"`, or an array. |
-| `row` | `sheet?`, `rows`, `height?`, `hidden?`, `style?` | Rows accept `"2:5"`, `"7"`, or an array. |
+| `column` | `sheet?`, `columns`, `width?`, `hidden?`, `style?`, `mode?` | Columns accept `"A:C"`, `"A"`, or an array. `style` sets the column default style; `merge` (default) keeps the existing column default and `replace` starts from the default style. Existing explicit cell styles are not overwritten; use the `style` operation for those cells. |
+| `row` | `sheet?`, `rows`, `height?`, `hidden?`, `style?`, `mode?` | Rows accept `"2:5"`, `"7"`, or an array. `height` is a number in 0–409 or `"auto"` to clear a custom height; `style`/`mode` follow the column default-style semantics. |
 | `insertRows` / `deleteRows` | `sheet?`, `rows` | Insert or delete rows, e.g. `"3"` or `"5:7"`. Formulas, merges, filters, validations, hyperlinks, defined names, tables and chart series are translated; cutting an array formula is refused. |
 | `insertColumns` / `deleteColumns` | `sheet?`, `columns` | Insert or delete columns, e.g. `"B"` or `"C:D"`. Column widths, table columns and defined names follow. |
 | `append` | `sheet?`, `values`, `formulas?`, `styles?`, `style?`, `table?` | Append after the real last row; `table` (name or `true`) extends the table range; styles are inherited from the row above and the auto filter grows. |
@@ -188,10 +188,24 @@ The edit returns:
 | `pageSetup` | `sheet?`, `orientation?`, `paperSize?`, `scale?`, `fitToPage?`, `fitToWidth?`, `fitToHeight?`, `pageOrder?`, `firstPageNumber?`, `useFirstPageNumber?`, `margins?`, `header?`, `footer?`, `centerHorizontally?`, `centerVertically?`, `gridLines?`, `blackAndWhite?`, `draft?`, `printArea?`, `printTitlesRows?`, `printTitlesColumns?` | Page setup, margins, print options and Excel header/footer codes (`&L/&C/&R/&P/&N/&D`). Print area and print titles are sheet-local `_xlnm.Print_Area` / `_xlnm.Print_Titles` defined names; pass `""` to clear. Scale and fit-to-page are mutually exclusive. |
 | `chart` | `sheet?`, `chartType`, `series`, `categories?`, `title?`, `anchor?`, `width?`, `height?` | Create a column, bar, line, area or pie chart on the target worksheet, with a data cache so it displays without recalculation. `series` is `[{name?, values, categories?}]`; values/categories are single-row or single-column ranges (sheet-qualified allowed). Existing drawings are reused and preserved; pie takes exactly one series. |
 | `sparkline` | `sheet?`, `cell`, `dataRange`, `type?`, flags and colors | Create a line/column/winLoss sparkline at one cell from a single-row/column range; supports markers, high/low/negative/first/last points, axis display, hidden data and color options. Existing `extLst` extensions are preserved; replacing a sparkline at the same cell removes the previous one. |
+| `autoFitColumns` | `sheet?`, `columns?`, `maxCells?` | Widens only columns with `hash` or `truncated` findings; `wrapClipped` and harmless `overflow` are excluded, and row heights are unchanged. |
+| `autoFitRows` | `sheet?`, `rows?`, `maxHeight?`, `maxCells?` | Gives wrapped text (`wrapClipped`) enough row height; `rows` can restrict the range and `maxHeight` defaults to 409. Column widths stay unchanged and vertical merge spans are accounted for. |
 
 Style fields (all optional): `bold`, `italic`, `underline`, `strike`, `size`, `font`, `color`, `bgColor`, `fill`, `border`, `borderColor`, `align`, `valign`, `wrap`, `indent`, `rotation`, `shrink`, `numFmt`, `locked`, `hidden`.
 
 Writing a date string (`YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss`) into a cell whose effective number format is a date/time format converts it to the correct Excel serial value.
+
+### Wrapping and layout repair
+
+`wrap:true` only sets the wrap attribute; **it does not change row height**. For long text:
+
+1. Set the style to `{wrap:true, valign:"top"}`.
+2. Use `autoFitRows` (or `row.heights`) to give those rows enough height.
+3. Check the returned `layoutReview`, then verify with `xlsx_analyze` (`include:["layout"]`) or `xlsx_visual` when needed.
+
+`autoFitColumns` only widens numeric `###` or genuinely truncated columns. It does not blindly widen text that can overflow across empty cells or text that is clipped vertically by wrapping; `overflow` is informational only. `xlsx_analyze` reports width and height advice separately in `widthSuggestions` and `rowHeightSuggestions`.
+
+After a committed write, `xlsx_edit` and `xlsx_create` return a compact `layoutReview` by default (`issueCounts`, up to 20 issues per sheet, and `suggestedAction`: `wrapClipped` → `increaseRowHeight`, `hash`/`truncated` → `widenColumn`). Pass `layout:false` to skip it, or tune the per-sheet budget with `layoutMaxIssues` / `layoutMaxCells`. Automatic visual comparison results also keep `visual.layout`.
 
 ## Safety and fidelity
 
@@ -252,7 +266,7 @@ Every visual result also carries `layout` diagnostics for the sheet (numeric `##
 - **Legacy formats go through the Office engine.** `.xls` and `.ods` are converted to `.xlsx` by the Host `officeKit` service before the OOXML engine sees them; the conversion may normalize formulas, charts and formatting, and the plugin never writes BIFF — editing a `.xls` saves a sibling `.xlsx` (`saveAs` overrides the path) and leaves the source untouched. `.xlsb` is still unsupported, and encrypted or digitally signed workbooks need to be unlocked or copied first.
 - **Visual baselines are per workbook/sheet/range/dpi.** Changing the DPI or range creates a separate baseline; deleting an entry in `.dsh-xlsx/visual` recaptures on the next compare. Rendering uses the Host Office engine's limits (at most 16 M pixels per image, 32 MiB PNG) and never blocks an edit.
 - **Strict Open XML** files are read and use strict relationship types for newly added sheets, but structural edits may not be accepted by every editor; a warning is returned.
-- Default size limits: 64 MiB per workbook, 96 MiB per sheet part, 200 000 cells per `set` block, 50 000 rows per row-layout operation. There is no 200-operation cap, and style/clear ranges and `cells` arrays are processed in full (no 20 000-cell cap); use `row.heights` / `column.widths` maps and `style.ranges` for compact multi-range batches, and `autoFitColumns` to apply recommended column widths.
+- Default size limits: 64 MiB per workbook, 96 MiB per sheet part, 200 000 cells per `set` block, 50 000 rows per row-layout operation. There is no 200-operation cap, and style/clear ranges and `cells` arrays are processed in full (no 20 000-cell cap); use `row.heights` / `column.widths` maps and `style.ranges` for compact multi-range batches, `autoFitColumns` for genuinely truncated columns, and `autoFitRows` for wrapped text that needs height.
 - A workbook with a huge worksheet XML that exceeds the memory guard is refused rather than half-edited.
 
 ## How it works

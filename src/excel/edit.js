@@ -33,7 +33,7 @@ import { applyComments } from './comments.js'
 import { applyPageSetup } from './page.js'
 import { applyChart, applySparkline } from './charts.js'
 import { analyzeWorkbook } from './analyze.js'
-import { recommendedColumnWidths } from './layout.js'
+import { recommendedColumnWidths, recommendedRowHeights } from './layout.js'
 import os from 'node:os'
 
 const EDITABLE_EXTENSIONS = new Set(['.xlsx', '.xlsm', '.xltx', '.xltm'])
@@ -101,8 +101,9 @@ export function applyOperations(workbook, operations, options = {}) {
         case 'chart': applyChartOperation(context, operation, index); break
         case 'sparkline': applySparklineOperation(context, operation, index); break
         case 'autoFitColumns': applyAutoFitColumnsOperation(context, operation, index); break
+        case 'autoFitRows': applyAutoFitRowsOperation(context, operation, index); break
         default:
-          fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, fillDown, fillRight, sort, dedupe, replace, freeze, autofilter, layout, sheet, defineName, dataValidation, conditionalFormat, protect, hyperlink, comment, pageSetup, chart, sparkline or autoFitColumns`)
+          fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, fillDown, fillRight, sort, dedupe, replace, freeze, autofilter, layout, sheet, defineName, dataValidation, conditionalFormat, protect, hyperlink, comment, pageSetup, chart, sparkline, autoFitColumns or autoFitRows`)
       }
       context.executedOperations.push({
         index: index + 1,
@@ -635,7 +636,13 @@ function applyUnmergeOperation(context, operation, index) {
 function applyColumnOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const { root } = loadSheetRoot(context.workbook, sheet)
-  const style = operation.style === undefined ? undefined : context.styles.resolve(requireStyleObject(operation.style), 0, 'merge').index
+  const mode = operation.mode ?? 'merge'
+  if (mode !== 'merge' && mode !== 'replace') fail('INVALID_OPERATION', `operation ${index + 1}: mode must be "merge" or "replace"`)
+  const rawStyle = operation.style === undefined ? undefined : requireStyleObject(operation.style)
+  // Resolve against each column's own dimension style; resolving against xf 0
+  // would silently drop a previous column-level bold/fill when a later call
+  // only sets another field (for example color).
+  const style = rawStyle === undefined ? undefined : (column, current) => context.styles.resolve(rawStyle, Number(current ?? 0), mode).index
   let changed = 0
   if (operation.columns !== undefined || operation.width !== undefined || operation.hidden !== undefined || operation.style !== undefined) {
     const selections = parseLineSelection(operation.columns ?? fail('INVALID_OPERATION', `operation ${index + 1}: column needs columns`), 'column')
@@ -670,7 +677,10 @@ function applyColumnOperation(context, operation, index) {
 function applyRowOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const { root } = loadSheetRoot(context.workbook, sheet)
-  const style = operation.style === undefined ? undefined : context.styles.resolve(requireStyleObject(operation.style), 0, 'merge').index
+  const mode = operation.mode ?? 'merge'
+  if (mode !== 'merge' && mode !== 'replace') fail('INVALID_OPERATION', `operation ${index + 1}: mode must be "merge" or "replace"`)
+  const rawStyle = operation.style === undefined ? undefined : requireStyleObject(operation.style)
+  const style = rawStyle === undefined ? undefined : (rowNumber, current) => context.styles.resolve(rawStyle, Number(current ?? 0), mode).index
   let changed = 0
   if (operation.rows !== undefined || operation.height !== undefined || operation.hidden !== undefined || operation.style !== undefined) {
     const selections = parseLineSelection(operation.rows ?? fail('INVALID_OPERATION', `operation ${index + 1}: row needs rows`), 'row')
@@ -688,7 +698,9 @@ function applyRowOperation(context, operation, index) {
     if (entries.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: row.heights must contain at least one entry`)
     for (const [selectionText, height] of entries) {
       const selections = parseLineSelection(selectionText, 'row')
-      if (typeof height !== 'number' || !Number.isFinite(height)) fail('INVALID_OPERATION', `operation ${index + 1}: row.heights["${selectionText}"] must be a finite number`)
+      if (height !== null && height !== 'auto' && (typeof height !== 'number' || !Number.isFinite(height))) {
+        fail('INVALID_OPERATION', `operation ${index + 1}: row.heights["${selectionText}"] must be a finite number or "auto"`)
+      }
       changed += applyRows(root, selections, { height, hidden: operation.hidden, style })
     }
   }
@@ -765,8 +777,9 @@ function applyAutoFilterOperation(context, operation, index) {
 
 /**
  * Auto-fit columns whose contents would be clipped (### or truncated text).
- * Widths come from the native layout heuristic so the operation can be used as
- * a one-click fix for xlsx_analyze layout findings.
+ * Widths come from the native layout heuristic. Wrapped text that is clipped
+ * vertically and harmless overflow into empty cells are deliberately excluded;
+ * use autoFitRows for the former.
  */
 function applyAutoFitColumnsOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
@@ -779,6 +792,7 @@ function applyAutoFitColumnsOperation(context, operation, index) {
       for (let column = selection.start; column <= selection.end; column++) wanted.add(column)
     }
   }
+  updateDimension(root)
   const recommendations = recommendedColumnWidths(context.workbook, sheet, {
     ...(operation.maxCells === undefined ? {} : { maxCells: operation.maxCells }),
   })
@@ -801,6 +815,57 @@ function applyAutoFitColumnsOperation(context, operation, index) {
   context.structural++
   context.structuralParts.add(sheet.partName)
   context.warnings.push(`auto-fit ${adjusted.length} column(s) on "${sheet.name}": ${adjusted.map(entry => `${entry.column} ${entry.from}→${entry.to}`).join(', ')}`)
+}
+
+/**
+ * Give wrapped text the row height it needs. Recommendations come from the
+ * same native layout heuristic as xlsx_analyze; this never changes column
+ * widths. For a vertically merged range the anchor row is raised by the span
+ * deficit, so the merged area's total height can show every line.
+ */
+function applyAutoFitRowsOperation(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  let wanted = null
+  if (operation.rows !== undefined) {
+    const selections = parseLineSelection(operation.rows, 'row')
+    wanted = new Set()
+    for (const selection of selections) {
+      for (let row = selection.start; row <= selection.end; row++) wanted.add(row)
+    }
+  }
+  let maxHeight = 409
+  if (operation.maxHeight !== undefined) {
+    maxHeight = Number(operation.maxHeight)
+    if (!Number.isFinite(maxHeight) || maxHeight < 0 || maxHeight > 409) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: autoFitRows maxHeight must be a finite number between 0 and 409`)
+    }
+  }
+  updateDimension(root)
+  const recommendations = recommendedRowHeights(context.workbook, sheet, {
+    ...(operation.maxCells === undefined ? {} : { maxCells: operation.maxCells }),
+  })
+  const adjusted = []
+  let capped = 0
+  for (const recommendation of recommendations) {
+    if (wanted !== null && !wanted.has(recommendation.row)) continue
+    const target = Math.min(maxHeight, Math.ceil(Number(recommendation.recommendedHeightPt) * 10) / 10)
+    if (!Number.isFinite(target) || target <= recommendation.currentHeightPt) continue
+    const changed = applyRows(root, [{ start: recommendation.row, end: recommendation.row }], { height: target })
+    if (changed > 0) {
+      adjusted.push({ row: recommendation.row, from: recommendation.currentHeightPt, to: target })
+      if (target + 0.05 < recommendation.recommendedHeightPt) capped++
+    }
+  }
+  if (adjusted.length === 0) {
+    context.warnings.push(`operation ${index + 1}: no rows on "${sheet.name}" needed a taller height${capped > 0 ? ` (maxHeight ${maxHeight} prevented ${capped} change(s))` : ''}`)
+    return
+  }
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+  context.warnings.push(`auto-fit ${adjusted.length} row(s) on "${sheet.name}": ${adjusted.map(entry => `${entry.row} ${entry.from}→${entry.to}`).join(', ')}`)
+  if (capped > 0) context.warnings.push(`maxHeight ${maxHeight} capped ${capped} auto-fitted row(s); those rows may still clip`)
 }
 
 function applyLayoutOperation(context, operation, index) {

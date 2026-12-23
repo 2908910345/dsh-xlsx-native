@@ -31,6 +31,7 @@ import { visualCheck } from './excel/visual.js'
 import { openWorkbook } from './excel/workbook.js'
 import { backupDirectory, auditFile } from './excel/workspace.js'
 import { analyzeWorkbook } from './excel/analyze.js'
+import { analyzeSheetLayout } from './excel/layout.js'
 import { convertToPdf, recalculateWithOffice } from './excel/office.js'
 import { scanSheetCells, usedRange } from './excel/sheet.js'
 import { clampRangeToCells, parseRange } from './excel/refs.js'
@@ -50,7 +51,46 @@ const jobs = new Map()
 const requestJobs = new Map()
 let jobCounter = 0
 
-const STYLE_DESCRIPTION = 'Compact style object. Recognized fields: bold, italic, underline, strike, size, font (name), color, bgColor, fill ("solid" or a color), border ("thin" or {left/right/top/bottom: "thin #RRGGBB"}), borderColor, align (horizontal), valign, wrap, indent, rotation (0-180), shrink, numFmt (format code such as "0.00%" or "yyyy-mm-dd"), locked, hidden.'
+const STYLE_DESCRIPTION = 'Compact style object. Recognized fields: bold, italic, underline, strike, size, font (name), color, bgColor, fill ("solid" or a color), border ("thin" or {left/right/top/bottom: "thin #RRGGBB"}), borderColor (paired with border), align (general/left/right/center/fill/justify/centerContinuous/distributed), valign (top/center/middle/bottom/justify/distributed), wrap (boolean; pair with row height or autoFitRows), indent, rotation (0-180), shrink, numFmt (format code such as "0.00%" or "yyyy-mm-dd"), locked, hidden.'
+
+const STYLE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  description: STYLE_DESCRIPTION,
+  properties: {
+    bold: { type: 'boolean' },
+    italic: { type: 'boolean' },
+    underline: { oneOf: [{ type: 'boolean' }, { type: 'string', enum: ['single', 'double', 'singleAccounting', 'doubleAccounting'] }] },
+    strike: { type: 'boolean' },
+    size: { type: 'number', description: 'Font size in points (1-409).' },
+    font: { type: 'string', description: 'Font family name.' },
+    color: { type: 'string', description: 'Font color: #RRGGBB, #AARRGGBB, CSS color name, theme:N or indexed:N.' },
+    bgColor: { type: 'string', description: 'Solid fill color.' },
+    fill: { oneOf: [{ type: 'boolean' }, { type: 'string' }], description: '"solid", "none", false or a color string.' },
+    border: {
+      oneOf: [
+        { type: 'boolean', enum: [false] },
+        { type: 'string', description: 'Line style such as thin, medium, dashed, dotted, thick or double, optionally followed by a color.' },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            left: { type: 'string' }, right: { type: 'string' }, top: { type: 'string' }, bottom: { type: 'string' }, diagonal: { type: 'string' },
+          },
+        },
+      ],
+    },
+    borderColor: { type: 'string', description: 'Border color; must be paired with border.' },
+    align: { type: 'string', enum: ['general', 'left', 'right', 'center', 'fill', 'justify', 'centerContinuous', 'distributed', 'default'], description: 'Horizontal alignment.' },
+    valign: { type: 'string', enum: ['top', 'center', 'middle', 'bottom', 'justify', 'distributed', 'default'], description: 'Vertical alignment.' },
+    wrap: { type: 'boolean', description: 'Word wrap. Row height is independent: pair it with a row height or autoFitRows.' },
+    indent: { type: 'integer', description: 'Indent level (0-250).' },
+    rotation: { type: 'integer', description: 'Text rotation (0-180).' },
+    shrink: { type: 'boolean' },
+    numFmt: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'Format code such as "0.00%" or a known built-in numeric id.' },
+    locked: { type: 'boolean' },
+    hidden: { type: 'boolean' },
+  },
+}
 
 /* ------------------------------------------------------------------ */
 /* config                                                              */
@@ -569,6 +609,7 @@ async function executeEditCore(ctx, exec, args, config) {
       result.visual = args.visual === false
         ? { skipped: true, reason: 'visual check disabled for this call' }
         : await maybeAutoVisual(ctx, exec, config, cwd, filePath, result, args.visual === true)
+      if (args.layout !== false) result.layoutReview = await layoutReviewForFile(filePath, args)
     }
     return result
   }
@@ -654,6 +695,7 @@ async function executeEditCore(ctx, exec, args, config) {
   result.visual = args.visual === false
     ? { skipped: true, reason: 'visual check disabled for this call' }
     : await maybeAutoVisual(ctx, exec, config, cwd, wrote.path, result, args.visual === true)
+  if (args.layout !== false) result.layoutReview = await layoutReviewForFile(wrote.path, args)
   return result
 }
 
@@ -703,8 +745,50 @@ async function maybeAutoVisual(ctx, exec, config, cwd, filePath, result, forced 
         changedPixels: visual.comparison.changedPixels,
       }),
       ...(visual.capturedBaseline === true ? { capturedBaseline: true } : {}),
+      ...(visual.layout === undefined ? {} : { layout: visual.layout }),
       images: visual.images,
       ...(visual.note === undefined ? {} : { note: visual.note }),
+    }
+  } catch (error) {
+    return { skipped: true, reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Cheap post-write layout review that does not depend on the Office renderer.
+ * It deliberately returns only the top issues per sheet; xlsx_analyze remains
+ * the full, paginated audit.
+ */
+async function layoutReviewForFile(filePath, args = {}) {
+  try {
+    const bytes = await fs.readFile(filePath)
+    const workbook = openWorkbook(bytes, { filePath })
+    const maxIssues = Number.isInteger(args.layoutMaxIssues) && args.layoutMaxIssues > 0 ? Math.min(args.layoutMaxIssues, 100) : 20
+    const maxCells = Number.isInteger(args.layoutMaxCells) && args.layoutMaxCells > 0 ? args.layoutMaxCells : 20_000
+    const sheets = []
+    const issueCounts = {}
+    let issueTotal = 0
+    for (const sheet of workbook.listSheets()) {
+      if (sheet.kind !== 'worksheet') continue
+      const analyzed = analyzeSheetLayout(workbook, sheet, { maxIssues, maxCells, printPlan: false })
+      if (analyzed.skipped === true) continue
+      issueTotal += analyzed.issueTotal ?? 0
+      for (const [type, count] of Object.entries(analyzed.issueCounts ?? {})) issueCounts[type] = (issueCounts[type] ?? 0) + count
+      sheets.push({
+        sheet: sheet.name,
+        issueTotal: analyzed.issueTotal ?? 0,
+        issueCounts: analyzed.issueCounts ?? {},
+        issues: analyzed.issues ?? [],
+        ...(analyzed.issuesTruncated === true ? { issuesTruncated: true } : {}),
+        ...(analyzed.truncated === true ? { truncated: true } : {}),
+      })
+    }
+    return {
+      estimated: true,
+      issueTotal,
+      issueCounts,
+      sheets,
+      note: 'Heuristic layout review: wrapClipped -> autoFitRows; hash/truncated -> autoFitColumns; overflow is informational. Verify with xlsx_visual before delivery.',
     }
   } catch (error) {
     return { skipped: true, reason: error instanceof Error ? error.message : String(error) }
@@ -721,12 +805,12 @@ function buildOperationSchema() {
     additionalProperties: false,
     required: ['op'],
     properties: {
-      op: { type: 'string', enum: ['set', 'style', 'clear', 'merge', 'unmerge', 'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze', 'autofilter', 'layout', 'sheet', 'defineName', 'dataValidation', 'conditionalFormat', 'protect', 'hyperlink', 'comment', 'pageSetup', 'chart', 'sparkline', 'autoFitColumns'], description: 'Operation kind.' },
+      op: { type: 'string', enum: ['set', 'style', 'clear', 'merge', 'unmerge', 'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze', 'autofilter', 'layout', 'sheet', 'defineName', 'dataValidation', 'conditionalFormat', 'protect', 'hyperlink', 'comment', 'pageSetup', 'chart', 'sparkline', 'autoFitColumns', 'autoFitRows'], description: 'Operation kind.' },
       sheet: { type: 'string', description: 'Target worksheet name or zero-based index. Omit for the first visible worksheet. For the sheet operation, use name instead.' },
       range: { type: 'string', description: 'A1 range for set/style/clear/merge/unmerge/autofilter. autofilter: omit range (or pass remove:true) to remove the filter.' },
       values: { type: 'array', items: { type: 'array' }, description: 'set: 2D values starting at range top-left; null/undefined cells are skipped. ISO date strings such as "2024-01-01" are automatically stored as Excel date serials with a date format; pass valueType:"text" to keep them as text.' },
       valueType: { type: 'string', enum: ['auto', 'text', 'date', 'number', 'boolean'], description: 'set: how values/cells[].value are interpreted. auto (default) detects ISO date strings; date forces ISO string or serial to an Excel date; text keeps ISO-looking strings as text.' },
-      heights: { type: 'object', additionalProperties: true, description: 'row: compact map of row selection to height, e.g. {"2": 24, "3:5": 18}. Applies heights in one operation.' },
+      heights: { type: 'object', additionalProperties: true, description: 'row: compact map of row selection to height, e.g. {"2": 24, "3:5": 18}; a value of "auto" clears a custom height.' },
       widths: { type: 'object', additionalProperties: true, description: 'column: compact map of column selection to width, e.g. {"A": 14, "B:C": 18}. Applies widths in one operation.' },
       formulas: { type: 'array', items: { type: 'array' }, description: 'set: 2D formula strings (leading = optional) parallel to values.' },
       styles: { type: 'array', items: { type: 'array' }, description: 'set: 2D style objects parallel to values.' },
@@ -741,7 +825,7 @@ function buildOperationSchema() {
             value: { description: 'Cell value: string, number, boolean or null (null clears content).' },
             valueType: { type: 'string', enum: ['auto', 'text', 'date', 'number', 'boolean'], description: 'How value is interpreted; date converts an ISO date string or serial to an Excel date, text keeps ISO strings as text.' },
             formula: { type: 'string', description: 'Formula without or with a leading =.' },
-            style: { type: 'object', additionalProperties: true, description: STYLE_DESCRIPTION },
+            style: STYLE_SCHEMA,
             clear: { type: 'string', enum: ['content', 'style', 'all'], description: 'Clear content, style, or both before writing.' },
           },
         },
@@ -762,8 +846,8 @@ function buildOperationSchema() {
           },
         },
       },
-      style: { type: 'object', additionalProperties: true, description: `Style object applied to written cells or the whole range for the style operation. ${STYLE_DESCRIPTION}` },
-      mode: { type: 'string', enum: ['merge', 'replace'], description: 'style: merge (default) keeps existing properties; replace uses only the supplied style.' },
+      style: { ...STYLE_SCHEMA, description: `Style object applied to written cells or the whole range for the style operation. ${STYLE_DESCRIPTION}` },
+      mode: { type: 'string', enum: ['merge', 'replace'], description: 'style/column/row: merge (default) keeps existing properties (for column/row, the dimension default style); replace starts from the default style.' },
       ranges: {
         type: 'array',
         description: 'style: compact array of {range, style, mode?} entries applied in one operation (e.g. borders on several areas at once).',
@@ -773,17 +857,17 @@ function buildOperationSchema() {
           required: ['range', 'style'],
           properties: {
             range: { type: 'string', description: 'A1 range to style.' },
-            style: { type: 'object', additionalProperties: true, description: STYLE_DESCRIPTION },
+            style: STYLE_SCHEMA,
             mode: { type: 'string', enum: ['merge', 'replace'], description: 'merge (default) or replace.' },
           },
         },
       },
       what: { type: 'string', enum: ['content', 'style', 'all'], description: 'clear: what to remove (default content).' },
-      columns: { description: 'column: column selection such as "A:C", "A" or ["A","C:E"]; insertColumns/deleteColumns: one column range such as "B" or "C:D"; autoFitColumns: optional columns to widen (omit for every narrow column).', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      columns: { description: 'column: column selection such as "A:C", "A" or ["A","C:E"]; insertColumns/deleteColumns: one column range such as "B" or "C:D"; autoFitColumns: optional columns to widen (omit for every clipped column; wrapClipped and overflow are not widened).', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
       width: { type: 'number', description: 'column: width in character units (0-255). chart: optional chart width in pixels (50-4000, default 640).' },
       hidden: { type: 'boolean', description: 'column/row: hide or show.' },
-      rows: { description: 'row: row selection such as "2:5", "7" or ["2","5:8"]; insertRows/deleteRows: one row range such as "3" or "5:7".', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
-      height: { type: 'number', description: 'row: height in points (0-409). chart: optional chart height in pixels (50-4000, default 360).' },
+      rows: { description: 'row: row selection such as "2:5", "7" or ["2","5:8"]; insertRows/deleteRows: one row range such as "3" or "5:7"; autoFitRows: optional rows to fit (omit for every clipped wrapped row).', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      height: { description: 'row: height in points (0-409), or "auto" to clear a custom height and return to automatic sizing. chart: optional chart height in pixels (50-4000, default 360).', oneOf: [{ type: 'number' }, { type: 'string', enum: ['auto'] }] },
       cell: { type: 'string', description: 'freeze: top-left cell of the scrolling pane, e.g. B2 (omit to unfreeze). sparkline: the single target cell such as B2.' },
       defaultRowHeight: { type: 'number', description: 'layout: default row height.' },
       defaultColWidth: { type: 'number', description: 'layout: default column width.' },
@@ -941,7 +1025,8 @@ function buildOperationSchema() {
       lastColor: { type: 'string', description: 'sparkline: last point color.' },
       highColor: { type: 'string', description: 'sparkline: high point color.' },
       lowColor: { type: 'string', description: 'sparkline: low point color.' },
-      maxCells: { type: 'integer', description: 'autoFitColumns: maximum cells to scan for layout recommendations (default 200000).' },
+      maxCells: { type: 'integer', description: 'autoFitColumns/autoFitRows: maximum cells to scan for layout recommendations (default 200000).' },
+      maxHeight: { type: 'number', description: 'autoFitRows: maximum row height in points (0-409, default 409). Capped rows still clip and are reported in warnings.' },
     },
   }
 }
@@ -1133,6 +1218,9 @@ function createTool(ctx, config, descriptions, titles) {
         operations: { type: 'array', items: buildOperationSchema(), description: 'Operations applied after creation, in order (same schema as xlsx_edit).' },
         overwrite: { type: 'boolean', description: 'Replace an existing file (default false). The existing workbook is used as the base and a backup is kept.' },
         dryRun: { type: 'boolean', description: 'Build and validate the workbook without writing it.' },
+        layout: { type: 'boolean', description: 'Attach a compact native layoutReview of the written workbook (issueCounts, top issues, suggested actions). Default true; pass false to skip.' },
+        layoutMaxIssues: { type: 'integer', description: 'layoutReview: maximum issues per sheet (default 20, capped at 100).' },
+        layoutMaxCells: { type: 'integer', description: 'layoutReview: maximum cells scanned per sheet (default 20000).' },
       },
     },
     output: { schema: {}, render: (_args, value) => renderJson(value) },
@@ -1178,6 +1266,7 @@ function createTool(ctx, config, descriptions, titles) {
           extra: { previousVersion: undefined },
         }))
         if (auditPath !== null) result.audit = auditPath
+        if (args.layout !== false) result.layoutReview = await layoutReviewForFile(filePath, args)
       }
       return result
     }),
@@ -1209,6 +1298,9 @@ function editTool(ctx, config, descriptions, titles) {
         saveAs: { type: 'string', description: '.xls/.ods only: the .xlsx output path. Defaults to the source path with a .xlsx extension.' },
         overwrite: { type: 'boolean', description: '.xls/.ods only: replace an existing saveAs target (default false).' },
         visual: { type: 'boolean', description: 'Force or disable the post-write visual comparison (default follows the plugin visualMode).' },
+        layout: { type: 'boolean', description: 'Attach a compact native layoutReview after a committed edit (issueCounts, top issues, suggested actions). Default true; pass false to skip.' },
+        layoutMaxIssues: { type: 'integer', description: 'layoutReview: maximum issues per sheet (default 20, capped at 100).' },
+        layoutMaxCells: { type: 'integer', description: 'layoutReview: maximum cells scanned per sheet (default 20000).' },
         requestId: { type: 'string', description: 'Idempotency key. Retrying with the same requestId in the same Session returns the existing job/result instead of applying the edit twice.' },
         background: { type: 'boolean', description: 'Return a job_id immediately and run the edit in the background.' },
         waitMs: { type: 'integer', description: 'Maximum milliseconds to wait before returning a job_id (default 15000, max 300000; 0 returns immediately).' },

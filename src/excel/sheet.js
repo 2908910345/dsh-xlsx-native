@@ -976,7 +976,9 @@ export function applyColumns(root, selections, options) {
         else delete attrs.hidden
       }
       if (options.style !== undefined) {
-        attrs.style = String(options.style)
+        const nextStyle = typeof options.style === 'function' ? options.style(column, previous?.style) : options.style
+        if (nextStyle === undefined || nextStyle === null) fail('INVALID_COLUMN', `column style resolver returned no style for column ${column}`)
+        attrs.style = String(nextStyle)
         attrs.customFormat = '1'
       }
       if (attrs.width === undefined && attrs.hidden === undefined && attrs.style === undefined) {
@@ -1030,17 +1032,24 @@ export function applyRows(root, selections, options) {
       const snapshot = () => [attr(row, 'ht'), attr(row, 'customHeight'), attr(row, 'hidden'), attr(row, 's'), attr(row, 'customFormat')].join('\u0000')
       const before = snapshot()
       if (options.height !== undefined) {
-        const height = Number(options.height)
-        if (!Number.isFinite(height) || height < 0 || height > 409) fail('INVALID_ROW', 'row height must be between 0 and 409')
-        setAttr(row, 'ht', String(height))
-        setAttr(row, 'customHeight', '1')
+        if (options.height === null || options.height === 'auto') {
+          removeAttr(row, 'ht')
+          removeAttr(row, 'customHeight')
+        } else {
+          const height = Number(options.height)
+          if (!Number.isFinite(height) || height < 0 || height > 409) fail('INVALID_ROW', 'row height must be between 0 and 409, or "auto"')
+          setAttr(row, 'ht', String(height))
+          setAttr(row, 'customHeight', '1')
+        }
       }
       if (options.hidden !== undefined) {
         if (options.hidden) setAttr(row, 'hidden', '1')
         else removeAttr(row, 'hidden')
       }
       if (options.style !== undefined) {
-        setAttr(row, 's', String(options.style))
+        const nextStyle = typeof options.style === 'function' ? options.style(rowNumber, attr(row, 's')) : options.style
+        if (nextStyle === undefined || nextStyle === null) fail('INVALID_ROW', `row style resolver returned no style for row ${rowNumber}`)
+        setAttr(row, 's', String(nextStyle))
         setAttr(row, 'customFormat', '1')
       }
       if (snapshot() !== before) changed++

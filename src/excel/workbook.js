@@ -236,10 +236,12 @@ export class Workbook {
     if (entry === undefined) {
       fail('INVALID_XLSX', `invalid xlsx package: worksheet part "${sheet.partName}" for "${sheet.name}" is missing`)
     }
-    if (entry.data.length > MAX_SHEET_XML_BYTES) {
-      fail('SHEET_TOO_LARGE', `worksheet "${sheet.name}" has ${entry.data.length} bytes of XML; the safety limit is ${MAX_SHEET_XML_BYTES} bytes`, 'Split the worksheet or raise the limit only if the host has enough memory.')
+    const liveDoc = this.sheetDocCache.get(sheet.partName) ?? this.xmlDirty.get(sheet.partName)
+    const data = liveDoc === undefined ? entry.data : Buffer.from(serializeXml(liveDoc), 'utf8')
+    if (data.length > MAX_SHEET_XML_BYTES) {
+      fail('SHEET_TOO_LARGE', `worksheet "${sheet.name}" has ${data.length} bytes of XML; the safety limit is ${MAX_SHEET_XML_BYTES} bytes`, 'Split the worksheet or raise the limit if the host has enough memory.')
     }
-    return entry.data.toString('utf8')
+    return data.toString('utf8')
   }
 
   hasPart(partName) {

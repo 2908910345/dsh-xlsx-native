@@ -111,7 +111,8 @@ assert.equal(filterRemoved.ok, true)
 assert.equal(openWorkbook(fs.readFileSync(batch), { filePath: batch }).sheetText(openWorkbook(fs.readFileSync(batch), { filePath: batch }).findSheet('S')).includes('<autoFilter'), false)
 const fit = path.join(workdir, 'fit.xlsx')
 await tool('xlsx_create').execute({ path: fit, sheets: ['F'], operations: [
-  { op: 'set', sheet: 'F', range: 'A1', values: [['A very long header that should widen the first column']] },
+  { op: 'set', sheet: 'F', range: 'A1:B1', values: [['A very long header that should widen the first column', 'blocker']] },
+  { op: 'column', sheet: 'F', columns: 'B', width: 15 },
 ] }, exec)
 const fitEdit = await tool('xlsx_edit').execute({ path: fit, operations: [{ op: 'autoFitColumns', sheet: 'F' }] }, exec)
 assert.equal(fitEdit.ok, true, JSON.stringify(fitEdit.error ?? {}))

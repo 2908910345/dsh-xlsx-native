@@ -27,6 +27,22 @@ const DEFAULT_COL_WIDTH = 8.43
 const DEFAULT_ROW_HEIGHT_PT = 15
 const COLUMN_CHAR_PX = 7
 const COLUMN_PADDING_PX = 5
+const DEFAULT_FONT_SIZE_PT = 11
+const WIDEN_ISSUES = new Set(['hash', 'truncated'])
+
+function roundLayout(value) {
+  return Math.round(value * 100) / 100
+}
+
+function fontSizeOf(styles, styleIndex, compactStyle) {
+  const fromCompact = Number(compactStyle?.font?.size)
+  if (Number.isFinite(fromCompact) && fromCompact > 0) return fromCompact
+  try {
+    const fromFull = Number(styles.describeFull(styleIndex)?.font?.size)
+    if (Number.isFinite(fromFull) && fromFull > 0) return fromFull
+  } catch { /* fall back to the OOXML default */ }
+  return DEFAULT_FONT_SIZE_PT
+}
 
 function isWideCodePoint(codePoint) {
   return (codePoint >= 0x1100 && codePoint <= 0x115f)
@@ -83,7 +99,7 @@ function formatDisplayNumber(value, formatCode, styles, styleIndex) {
   return text
 }
 
-function cellDisplay(cell, styles) {
+function cellDisplay(cell, styles, styleIndex = cell.style) {
   if (cell === undefined) return { text: '', kind: 'empty', width: 0 }
   if (cell.error === true) {
     const text = String(cell.value ?? '#VALUE!')
@@ -91,16 +107,16 @@ function cellDisplay(cell, styles) {
   }
   const value = cell.value
   if (value === null || value === undefined || value === '') return { text: '', kind: 'empty', width: 0 }
-  const style = safeDescribe(styles, cell.style)
+  const style = safeDescribe(styles, styleIndex)
   if (typeof value === 'number') {
     if (cell.type === 'd') {
       return { text: String(value), kind: 'date', width: displayWidth(String(value)) }
     }
-    const isDate = styles.isDateStyle(cell.style)
-    const formatCode = styles.numberFormatCode(cell.style)
+    const isDate = styles.isDateStyle(styleIndex)
+    const formatCode = styles.numberFormatCode(styleIndex)
     const text = isDate
-      ? (styles.isTimeOnlyStyle(cell.style) ? 'hh:mm:ss' : formatDisplayNumber(value, formatCode, styles, cell.style))
-      : formatDisplayNumber(value, formatCode, styles, cell.style)
+      ? (styles.isTimeOnlyStyle(styleIndex) ? 'hh:mm:ss' : formatDisplayNumber(value, formatCode, styles, styleIndex))
+      : formatDisplayNumber(value, formatCode, styles, styleIndex)
     return { text, kind: isDate ? 'date' : 'number', width: displayWidth(text), style }
   }
   if (typeof value === 'boolean') {
@@ -195,25 +211,29 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
     const entry = layout.columns?.[columnLabel(column)]
     const hidden = entry?.hidden === true
     const widthChars = hidden ? 0 : Number.isFinite(entry?.width) ? entry.width : defaultColumnWidth
-    return { hidden, widthChars, pixels: Math.max(0, widthChars * COLUMN_CHAR_PX + COLUMN_PADDING_PX) }
+    return { hidden, widthChars, pixels: Math.max(0, widthChars * COLUMN_CHAR_PX + COLUMN_PADDING_PX), style: Number.isInteger(entry?.style) ? entry.style : undefined }
   }
   const rowInfo = row => {
     const entry = layout.rows?.[row]
     const hidden = entry?.hidden === true
     const heightPt = hidden ? 0 : Number.isFinite(entry?.height) ? entry.height : defaultRowHeight
-    return { hidden, heightPt }
+    return { hidden, heightPt, style: Number.isInteger(entry?.style) ? entry.style : undefined }
   }
 
   const issueCounts = {}
   const issues = []
   const narrow = new Map()
+  const widthSuggestions = new Map()
+  const rowHeightSuggestions = new Map()
   let scanned = 0
 
   const addIssue = (type, reference, row, column, info, extra) => {
     const columnInfoValue = columnInfo(column)
+    const suggestedAction = type === 'wrapClipped' ? 'increaseRowHeight' : type === 'hash' || type === 'truncated' ? 'widenColumn' : 'review'
     const issue = {
       type,
       severity: type === 'overflow' ? 'info' : 'warning',
+      suggestedAction,
       sheet: sheet.name,
       cell: reference,
       column: columnLabel(column),
@@ -230,6 +250,51 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
       recommendedWidthChars: Math.max(previous?.recommendedWidthChars ?? 0, Math.ceil(recommended * 10) / 10),
       issueCount: (previous?.issueCount ?? 0) + 1,
     })
+    if (WIDEN_ISSUES.has(type)) {
+      const targetWidth = roundLayout(Math.ceil(Number(issue.requiredWidthChars ?? columnInfoValue.widthChars) * 10) / 10)
+      const previousWidth = widthSuggestions.get(column)
+      widthSuggestions.set(column, {
+        column: columnLabel(column),
+        widthChars: roundLayout(columnInfoValue.widthChars),
+        recommendedWidthChars: Math.max(previousWidth?.recommendedWidthChars ?? 0, targetWidth),
+        issueCount: (previousWidth?.issueCount ?? 0) + 1,
+      })
+    } else if (type === 'wrapClipped') {
+      const target = Number(extra.suggestedHeightPt ?? extra.requiredHeightPt ?? rowInfo(row).heightPt)
+      const previousHeight = rowHeightSuggestions.get(row)
+      rowHeightSuggestions.set(row, {
+        row,
+        heightPt: roundLayout(rowInfo(row).heightPt),
+        recommendedHeightPt: Math.max(previousHeight?.recommendedHeightPt ?? 0, roundLayout(target)),
+        issueCount: (previousHeight?.issueCount ?? 0) + 1,
+      })
+    }
+  }
+
+  const cellAt = (row, column) => scan.cells.get(formatCellRef(row, column))
+  const slotOccupied = (row, column) => {
+    if (merges.has(`${row},${column}`)) return true
+    return !cellEmpty(cellAt(row, column))
+  }
+
+  // Sum the empty slots a non-wrapping text can spill into before the first
+  // occupied boundary. The result distinguishes true clipping (truncated)
+  // from harmless overflow into empty cells.
+  const spillCapacity = (row, startColumn, step, initialChars) => {
+    let totalChars = initialChars
+    let boundary
+    let column = startColumn
+    const lowest = scanRange.c1
+    while (column >= lowest && column <= scanRange.c2 && column <= 16_384) {
+      if (slotOccupied(row, column)) {
+        boundary = formatCellRef(row, column)
+        break
+      }
+      totalChars += columnInfo(column).pixels / COLUMN_CHAR_PX
+      column += step
+    }
+    const blocked = boundary !== undefined || column < 1 || column > 16_384
+    return { totalChars, boundary, blocked }
   }
 
   for (let row = range.r1; row <= range.r2; row++) {
@@ -245,20 +310,29 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
       const colState = columnInfo(column)
       if (colState.hidden || rowState.hidden) continue
       scanned++
-      const display = cellDisplay(cell, styles)
+      const effectiveStyle = cell.style !== 0 ? cell.style : (rowState.style ?? colState.style ?? 0)
+      const display = cellDisplay(cell, styles, effectiveStyle)
       if (display.kind === 'empty' || display.width <= 0) continue
-      const style = { ...safeDescribe(styles, cell.style), ...display.style }
+      const style = { ...safeDescribe(styles, effectiveStyle), ...display.style }
       const wrap = style.wrap === true
       const shrink = style.shrink === true
       const merged = merges.get(mergeKey)
       let spanColumns = 1
       let spanPixels = colState.pixels
       let nextColumn = column + 1
+      let spanRows = 1
+      let availableHeightPt = rowState.heightPt
       if (merged !== undefined) {
         spanColumns = merged.c2 - merged.c1 + 1
         spanPixels = 0
         for (let index = merged.c1; index <= merged.c2; index++) spanPixels += columnInfo(index).pixels
         nextColumn = merged.c2 + 1
+        spanRows = merged.r2 - merged.r1 + 1
+        availableHeightPt = 0
+        for (let index = merged.r1; index <= merged.r2; index++) {
+          const slot = rowInfo(index)
+          if (!slot.hidden) availableHeightPt += slot.heightPt
+        }
         // Merged cells display in the anchor box, not the first column box.
       }
       const availableChars = Math.max(0.1, (spanPixels - COLUMN_PADDING_PX) / COLUMN_CHAR_PX)
@@ -278,35 +352,35 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
         if (wrap) {
           let lineCount = 0
           for (const line of lines) lineCount += Math.max(1, Math.ceil(displayWidth(line) / availableChars))
-          const neededHeightPt = lineCount * defaultRowHeight
-          const availableHeightPt = rowState.heightPt
+          const fontSizePt = fontSizeOf(styles, effectiveStyle, style)
+          const lineHeightPt = Math.max(defaultRowHeight, Math.ceil(fontSizePt * 1.35))
+          const neededHeightPt = lineCount * lineHeightPt
           if (!shrink && neededHeightPt > availableHeightPt + 0.5) {
+            const suggestedHeightPt = roundLayout(rowState.heightPt + Math.max(0, neededHeightPt - availableHeightPt))
             addIssue('wrapClipped', reference, row, column, cell, {
               value: display.text.length > 40 ? `${display.text.slice(0, 40)}...` : display.text,
               requiredWidthChars,
               lines: lineCount,
-              rowHeightPt: Math.round(availableHeightPt * 100) / 100,
-              requiredHeightPt: Math.round(neededHeightPt * 100) / 100,
+              rowHeightPt: roundLayout(availableHeightPt),
+              requiredHeightPt: roundLayout(neededHeightPt),
+              suggestedHeightPt,
+              ...(spanRows > 1 ? { rowSpan: spanRows } : {}),
             })
           }
         } else if (!shrink) {
           const longestLine = Math.max(...lines.map(line => displayWidth(line)))
           if (longestLine > availableChars + 0.25) {
-            const adjacentColumn = style.align === 'right'
+            const direction = style.align === 'right' ? -1 : 1
+            const adjacentColumn = direction === -1
               ? (merged === undefined ? column - 1 : merged.c1 - 1)
               : nextColumn
-            const adjacent = adjacentColumn >= 1 ? scan.cells.get(formatCellRef(row, adjacentColumn)) : undefined
-            const adjacentReference = adjacentColumn >= 1 ? formatCellRef(row, adjacentColumn) : undefined
-            const adjacentOccupied = adjacentColumn < 1
-              ? true
-              : adjacentColumn > 16_384
-                ? true
-                : !cellEmpty(adjacent) && !(merges.get(`${row},${adjacentColumn}`) === null)
-            const type = adjacentOccupied ? 'truncated' : 'overflow'
+            const capacity = spillCapacity(row, adjacentColumn, direction, availableChars)
+            const clipped = capacity.blocked && longestLine > capacity.totalChars + 0.25
+            const type = clipped ? 'truncated' : 'overflow'
             addIssue(type, reference, row, column, cell, {
               value: display.text.length > 40 ? `${display.text.slice(0, 40)}...` : display.text,
               requiredWidthChars: longestLine + 0.5,
-              ...(adjacentReference === undefined ? {} : { adjacentCell: adjacentReference }),
+              ...(capacity.boundary === undefined ? {} : { adjacentCell: capacity.boundary }),
               columnsSpanned: spanColumns,
             })
           }
@@ -325,8 +399,10 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
     issues,
     issuesTruncated: issues.length < Object.values(issueCounts).reduce((total, count) => total + count, 0),
     narrowColumns: [...narrow.values()].sort((a, b) => b.issueCount - a.issueCount || a.column.localeCompare(b.column)),
+    widthSuggestions: [...widthSuggestions.values()].sort((a, b) => b.issueCount - a.issueCount || a.column.localeCompare(b.column)),
+    rowHeightSuggestions: [...rowHeightSuggestions.values()].sort((a, b) => a.row - b.row),
     estimated: true,
-    note: 'Layout diagnostics are heuristic estimates based on cell text, column widths, row heights, wrap and shrink settings; verify with xlsx_visual before delivery.',
+    note: 'Layout diagnostics are heuristic estimates based on cell text, column widths, row heights, font size, wrap and shrink settings; verify with xlsx_visual before delivery. widthSuggestions only covers hash/truncated issues; rowHeightSuggestions covers wrapClipped.',
   }
   if (options.printPlan !== false) {
     result.printPlan = printPlanForSheet(workbook, sheet, { maxPages: options.maxPages })
@@ -335,11 +411,12 @@ export function analyzeSheetLayout(workbook, sheet, options = {}) {
 }
 
 /**
- * Recommend wider column widths for a worksheet's clipped/truncated columns.
- * Derived from analyzeSheetLayout's narrowColumns: only columns whose
- * recommended width is strictly greater than their current width are returned,
- * so an auto-fit operation never shrinks columns. Returns [] when no column
- * needs widening (or for non-worksheet sheets).
+ * Recommend wider column widths for clipped/truncated columns (hash/truncated).
+ * Uses analyzeSheetLayout's widthSuggestions, not overflow hints or wrapped
+ * text: those are either harmless or need a row-height fix instead. Only
+ * columns whose recommended width is strictly greater than their current width
+ * are returned, so an auto-fit operation never shrinks columns. Returns [] when
+ * no column needs widening (or for non-worksheet sheets).
  * @param {import('./workbook.js').Workbook} workbook
  * @param {any} [sheet] worksheet name, index or sheet object; defaults to the first visible worksheet
  * @param {{range?: string, maxIssues?: number, maxCells?: number, maxPages?: number}} [options]
@@ -351,9 +428,9 @@ export function recommendedColumnWidths(workbook, sheet, options = {}) {
     : workbook.findSheet(sheet)
   if (target === undefined || target === null) return []
   const result = analyzeSheetLayout(workbook, target, { ...options, printPlan: false })
-  if (result.skipped === true || !Array.isArray(result.narrowColumns)) return []
+  if (result.skipped === true || !Array.isArray(result.widthSuggestions)) return []
   const output = []
-  for (const entry of result.narrowColumns) {
+  for (const entry of result.widthSuggestions) {
     const currentWidthChars = Number.isFinite(entry.widthChars) ? entry.widthChars : 0
     const recommendedWidthChars = Number.isFinite(entry.recommendedWidthChars) ? entry.recommendedWidthChars : currentWidthChars
     if (!(recommendedWidthChars > currentWidthChars)) continue
@@ -363,6 +440,40 @@ export function recommendedColumnWidths(workbook, sheet, options = {}) {
       recommendedWidthChars,
       issueCount: entry.issueCount,
       deltaWidthChars: Math.round((recommendedWidthChars - currentWidthChars) * 100) / 100,
+    })
+  }
+  return output
+}
+
+/**
+ * Recommend row heights for wrapped text that is clipped by the current row
+ * height. The returned height is the value to pass to the row operation: for a
+ * vertically merged range it is the anchor row's new height (current anchor
+ * height plus the span deficit), so the merged area's total height fits the
+ * wrapped lines. Rows whose content is not clipped are omitted.
+ * @param {import('./workbook.js').Workbook} workbook
+ * @param {any} [sheet] worksheet name, index or sheet object; defaults to the first visible worksheet
+ * @param {{range?: string, maxIssues?: number, maxCells?: number}} [options]
+ * @returns {{row: number, currentHeightPt: number, recommendedHeightPt: number, issueCount: number, deltaHeightPt: number}[]}
+ */
+export function recommendedRowHeights(workbook, sheet, options = {}) {
+  const target = sheet !== null && typeof sheet === 'object' && typeof sheet.kind === 'string'
+    ? sheet
+    : workbook.findSheet(sheet)
+  if (target === undefined || target === null) return []
+  const result = analyzeSheetLayout(workbook, target, { ...options, printPlan: false })
+  if (result.skipped === true || !Array.isArray(result.rowHeightSuggestions)) return []
+  const output = []
+  for (const entry of result.rowHeightSuggestions) {
+    const currentHeightPt = Number.isFinite(entry.heightPt) ? entry.heightPt : 0
+    const recommendedHeightPt = Number.isFinite(entry.recommendedHeightPt) ? entry.recommendedHeightPt : currentHeightPt
+    if (!(recommendedHeightPt > currentHeightPt)) continue
+    output.push({
+      row: entry.row,
+      currentHeightPt,
+      recommendedHeightPt,
+      issueCount: entry.issueCount,
+      deltaHeightPt: roundLayout(recommendedHeightPt - currentHeightPt),
     })
   }
   return output

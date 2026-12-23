@@ -455,8 +455,8 @@ export function applyPageSetup(workbook, sheet, root, operation) {
   }
 
   // printOptions
-  const printOptionKeys = ['horizontalCentered', 'verticalCentered', 'gridLines', 'blackAndWhite', 'draft']
-  if (printOptionKeys.some(key => operation[key === 'centerHorizontally' ? 'centerHorizontally' : key === 'centerVertically' ? 'centerVertically' : key] !== undefined)) {
+  const printOptionKeys = ['centerHorizontally', 'centerVertically', 'gridLines', 'blackAndWhite', 'draft']
+  if (printOptionKeys.some(key => operation[key] !== undefined)) {
     let options = child(root, 'printOptions')
     if (options === undefined) {
       options = el('printOptions')

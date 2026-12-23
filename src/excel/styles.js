@@ -36,7 +36,16 @@ const NAMED_COLORS = new Map(Object.entries({
 
 const FONT_ORDER = ['name', 'charset', 'family', 'b', 'i', 'strike', 'outline', 'shadow', 'condense', 'extend', 'color', 'sz', 'u', 'vertAlign', 'scheme']
 const BORDER_SIDES = ['left', 'right', 'top', 'bottom', 'diagonal']
+const HORIZONTAL_ALIGNMENTS = new Set(['general', 'left', 'right', 'center', 'fill', 'justify', 'centerContinuous', 'distributed'])
+const VERTICAL_ALIGNMENTS = new Set(['top', 'center', 'middle', 'bottom', 'justify', 'distributed'])
+const BORDER_LINE_STYLES = new Set(['thin', 'medium', 'dashed', 'dotted', 'thick', 'double', 'hair', 'mediumDashed', 'dashDot', 'mediumDashDot', 'dashDotDot', 'mediumDashDotDot', 'slantDashDot'])
 const STYLESHEET_ORDER = ['numFmts', 'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', 'cellStyles', 'dxfs', 'tableStyles', 'colors', 'extLst']
+
+/** OOXML xsd:boolean lexical values used by attributes such as wrapText. */
+function xmlBoolean(value, fallback = false) {
+  if (value === undefined) return fallback
+  return value === '1' || value === 'true'
+}
 
 /**
  * Normalize a color string to the OOXML `rgb` value.
@@ -74,7 +83,7 @@ function readColor(element) {
   }
   const indexed = attr(element, 'indexed')
   if (indexed !== undefined) return `indexed:${indexed}`
-  if ((attr(element, 'auto') ?? '') === '1') return 'auto'
+  if (xmlBoolean(attr(element, 'auto'))) return 'auto'
   return undefined
 }
 
@@ -200,12 +209,12 @@ function alignmentValue(xf) {
   if (horizontal !== undefined && horizontal !== 'general') output.align = horizontal
   const vertical = attr(alignment, 'vertical')
   if (vertical !== undefined && vertical !== 'bottom') output.valign = vertical
-  if ((attr(alignment, 'wrapText') ?? '') === '1') output.wrap = true
+  if (xmlBoolean(attr(alignment, 'wrapText'))) output.wrap = true
   const indent = attr(alignment, 'indent')
   if (indent !== undefined && Number(indent) > 0) output.indent = Number(indent)
   const rotation = attr(alignment, 'textRotation')
   if (rotation !== undefined && Number(rotation) !== 0) output.rotation = Number(rotation)
-  if ((attr(alignment, 'shrinkToFit') ?? '') === '1') output.shrink = true
+  if (xmlBoolean(attr(alignment, 'shrinkToFit'))) output.shrink = true
   return output
 }
 
@@ -213,8 +222,8 @@ function protectionValue(xf) {
   const protection = child(xf, 'protection')
   if (protection === undefined) return {}
   const output = {}
-  if ((attr(protection, 'locked') ?? '1') === '0') output.locked = false
-  if ((attr(protection, 'hidden') ?? '0') === '1') output.hidden = true
+  if (!xmlBoolean(attr(protection, 'locked'), true)) output.locked = false
+  if (xmlBoolean(attr(protection, 'hidden'))) output.hidden = true
   return output
 }
 
@@ -388,12 +397,12 @@ export class Styles {
       border: borderFull(this.borders[Number(attr(xf, 'borderId') ?? 0)]),
       align: attr(alignment, 'horizontal') ?? 'general',
       valign: attr(alignment, 'vertical') ?? 'bottom',
-      wrap: (attr(alignment, 'wrapText') ?? '') === '1',
+      wrap: xmlBoolean(attr(alignment, 'wrapText')),
       indent: Number(attr(alignment, 'indent') ?? 0),
       rotation: Number(attr(alignment, 'textRotation') ?? 0),
-      shrink: (attr(alignment, 'shrinkToFit') ?? '') === '1',
-      locked: protection === undefined ? true : (attr(protection, 'locked') ?? '1') !== '0',
-      hidden: protection !== undefined && (attr(protection, 'hidden') ?? '0') === '1',
+      shrink: xmlBoolean(attr(alignment, 'shrinkToFit')),
+      locked: protection === undefined ? true : xmlBoolean(attr(protection, 'locked'), true),
+      hidden: protection !== undefined && xmlBoolean(attr(protection, 'hidden')),
     }
   }
 
@@ -632,8 +641,14 @@ export class Styles {
   }
 
   internNumberFormat(value) {
-    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value
+    if (typeof value === 'number') {
+      if (!BUILTIN_NUMBER_FORMATS.has(value) && !this.numFmts.has(value)) {
+        fail('INVALID_STYLE', `unknown numeric numFmt id ${value}; pass a format code string such as "0.00%" or a known built-in id`)
+      }
+      return value
+    }
     const code = String(value)
+    if (code.trim() === '') fail('INVALID_STYLE', 'numFmt must not be an empty format code')
     if (BUILTIN_BY_CODE.has(code)) return BUILTIN_BY_CODE.get(code)
     for (const [id, record] of this.numFmts) {
       if (record.code === code) return id
@@ -813,6 +828,33 @@ const STYLE_INPUT_KEYS = new Set([
 ])
 const FONT_OBJECT_KEYS = new Set([...STYLE_INPUT_KEYS].filter(key => key !== 'font').concat('name'))
 
+function validateAlignmentValue(key, value, allowed) {
+  if (value === undefined || value === false || value === 'default' || value === 'general') return
+  if (typeof value !== 'string' || !allowed.has(value)) {
+    fail('INVALID_STYLE', `${key} must be one of ${[...allowed].join(', ')}, "default" or false; got ${JSON.stringify(value)}`)
+  }
+}
+
+function validateBorderValue(border) {
+  if (border === undefined || border === false || border === 0 || border === 'none') return
+  const checkSide = (value, label) => {
+    if (value === false || value === 0 || value === 'none') return
+    if (typeof value !== 'string' || value.trim() === '') fail('INVALID_STYLE', `${label} must be a border line style such as "thin" or false`)
+    const lineStyle = value.trim().split(/\s+/u)[0]
+    if (!BORDER_LINE_STYLES.has(lineStyle)) {
+      fail('INVALID_STYLE', `unknown border line style "${lineStyle}" in ${label}; use ${[...BORDER_LINE_STYLES].join(', ')}`)
+    }
+  }
+  if (typeof border === 'string') { checkSide(border, 'border'); return }
+  if (border === null || typeof border !== 'object' || Array.isArray(border)) {
+    fail('INVALID_STYLE', 'border must be a line style string such as "thin", an object of sides, or false')
+  }
+  for (const [side, value] of Object.entries(border)) {
+    if (!BORDER_SIDES.includes(side)) fail('INVALID_STYLE', `unknown border side "${side}"; use left, right, top, bottom or diagonal`)
+    checkSide(value, `border.${side}`)
+  }
+}
+
 /** Normalize user style aliases into the canonical style fields. */
 export function normalizeStyleInput(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -872,11 +914,31 @@ export function normalizeStyleInput(input) {
     }
     style.underline = value
   }
-  if (style.border !== undefined && typeof style.border !== 'string' && typeof style.border !== 'object') {
-    fail('INVALID_STYLE', 'border must be a line style string such as "thin", an object of sides, or false')
+  for (const key of ['bold', 'italic', 'strike', 'wrap', 'shrink', 'locked', 'hidden']) {
+    if (style[key] !== undefined && typeof style[key] !== 'boolean') {
+      fail('INVALID_STYLE', `${key} must be a boolean, got ${JSON.stringify(style[key])}`)
+    }
+  }
+  if (style.font !== undefined && (typeof style.font !== 'string' || style.font.trim() === '')) {
+    fail('INVALID_STYLE', 'font must be a non-empty font name')
+  }
+  validateAlignmentValue('align', style.align, HORIZONTAL_ALIGNMENTS)
+  validateAlignmentValue('valign', style.valign, VERTICAL_ALIGNMENTS)
+  validateBorderValue(style.border)
+  if (style.borderColor !== undefined && (style.border === undefined || style.border === false || style.border === 'none' || style.border === 0)) {
+    fail('INVALID_STYLE', 'borderColor needs border, for example {"border":"thin","borderColor":"#BFBFBF"}')
+  }
+  if (style.fill !== undefined && typeof style.fill !== 'string' && typeof style.fill !== 'boolean') {
+    fail('INVALID_STYLE', 'fill must be "solid", "none", false or a color string; use bgColor for solid colors')
   }
   if (style.numFmt !== undefined && typeof style.numFmt !== 'string' && typeof style.numFmt !== 'number') {
     fail('INVALID_STYLE', 'numFmt must be a format code string such as "0.00%" or a built-in format id')
+  }
+  if (typeof style.numFmt === 'number' && (!Number.isInteger(style.numFmt) || style.numFmt < 0)) {
+    fail('INVALID_STYLE', 'numeric numFmt must be a non-negative integer built-in format id')
+  }
+  if (typeof style.numFmt === 'string' && style.numFmt.trim() === '') {
+    fail('INVALID_STYLE', 'numFmt must not be an empty format code')
   }
   if (style.rotation !== undefined) {
     const rotation = Number(style.rotation)

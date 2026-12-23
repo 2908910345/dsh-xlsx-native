@@ -32,7 +32,7 @@
 | `xlsx_inspect` | 工作簿总览：工作表与可见性、已用区域、表格、图表、图片、批注、迷你图、数据验证、条件格式、定义名称、样式库、警告、版本令牌。只读。 |
 | `xlsx_read` | 读取指定区域：二维值、稀疏公式、去重样式、日期类型、合并、布局（冻结/筛选/行高/列宽），可选验证、批注、超链接、表格、条件格式和页面设置（打印设置、页边距、页眉页脚、打印区域/标题、手动分页符）。只读。 |
 | `xlsx_create` | 新建 `.xlsx`：空白工作簿、多工作表，或字节级复制模板；可在同一次调用里写表头、公式、样式、列宽、冻结、筛选、表格与定义名称。 |
-| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、插入/删除行列、追加行、排序、去重、查找替换、冻结、筛选、布局、工作表增删改移复制、定义名称、数据验证、条件格式、保护、超链接、批注、页面设置、图表和迷你图。 |
+| `xlsx_edit` | 一次事务执行一批操作：值、公式、样式、清除、合并、列、行、插入/删除行列、追加行、排序、去重、查找替换、冻结、筛选、布局、工作表增删改移复制、定义名称、数据验证、条件格式、保护、超链接、批注、页面设置、图表、迷你图、`autoFitColumns` 与 `autoFitRows`。成功写入默认返回紧凑的 `layoutReview`。 |
 | `xlsx_job` | 查询/等待超过等待阈值后转入后台的 `xlsx_edit`/`xlsx_batch` 任务，返回最终版本号与变更摘要；`waitMs` 可等待任务完成。 |
 | `xlsx_calc` | 计算工作簿中的公式并与文件里的缓存值对比，返回 `calculated`、`mismatch`、`unsupported`。`engine: "builtin"` 使用进程内公式引擎（含 ROW/ROWS/COLUMN/COLUMNS、EDATE/EOMONTH/DATEDIF、SUMPRODUCT）；`engine: "office"` 把内存副本交给 Host 的 LibreOffice 引擎重算，可覆盖内置引擎不支持的公式。只读。 |
 | `xlsx_backup` | 列出自动备份，或恢复指定备份（恢复前会再备份当前文件）。Client 卡片提供一键回滚（走 `/xlsx-rollback` 命令）。 |
@@ -165,8 +165,8 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 | `style` | `sheet?`、`range`、`style`、`mode?` | `merge`（默认）在现有样式上合并；`replace` 从默认格式重新开始。 |
 | `clear` | `sheet?`、`range`、`what?` | `content`、`style`、`all`。 |
 | `merge` / `unmerge` | `sheet?`、`range` | 重叠合并报错；取消不存在的合并报错。 |
-| `column` | `sheet?`、`columns`、`width?`、`hidden?`、`style?` | 列选择支持 `"A:C"`、`"A"` 或数组。 |
-| `row` | `sheet?`、`rows`、`height?`、`hidden?`、`style?` | 行选择支持 `"2:5"`、`"7"` 或数组。 |
+| `column` | `sheet?`、`columns`、`width?`、`hidden?`、`style?`、`mode?` | 列选择支持 `"A:C"`、`"A"` 或数组。`style` 写列默认样式；`merge`（默认）以该列原有默认样式为基线，`replace` 从默认样式开始。它不覆盖已有单元格显式样式，逐格套样式请用 `style`。 |
+| `row` | `sheet?`、`rows`、`height?`、`hidden?`、`style?`、`mode?` | 行选择支持 `"2:5"`、`"7"` 或数组。`height` 可为 0–409 的数字，或 `"auto"` 清除自定义高度；`style`/`mode` 同列默认样式语义。 |
 | `insertRows` / `deleteRows` | `sheet?`、`rows` | 插入/删除行，例如 `"3"`、`"5:7"`。公式、合并、筛选、验证、超链接、定义名称、表格、图表系列会同步平移/收缩；数组公式被切开时拒绝。 |
 | `insertColumns` / `deleteColumns` | `sheet?`、`columns` | 插入/删除列，例如 `"B"`、`"C:D"`。列宽/隐藏列、表格列、定义名称一并调整。 |
 | `append` | `sheet?`、`values`、`formulas?`、`styles?`、`style?`、`table?` | 在真实末行之后追加行；`table` 为表名或 `true` 时扩展表格范围；自动继承上方行的样式，并扩展自动筛选。 |
@@ -187,10 +187,24 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 | `pageSetup` | `sheet?`、`orientation?`、`paperSize?`、`scale?`、`fitToPage?`、`fitToWidth?`、`fitToHeight?`、`pageOrder?`、`firstPageNumber?`、`useFirstPageNumber?`、`margins?`、`header?`、`footer?`、`centerHorizontally?`、`centerVertically?`、`gridLines?`、`blackAndWhite?`、`draft?`、`printArea?`、`printTitlesRows?`、`printTitlesColumns?` | 页面设置、页边距、打印选项与 Excel 页眉页脚代码（`&L/&C/&R/&P/&N/&D`）。打印区域/重复标题写入工作表级 `_xlnm.Print_Area` / `_xlnm.Print_Titles` 定义名称，传 `""` 清除。缩放与适应页面互斥。 |
 | `chart` | `sheet?`、`chartType`、`series`、`categories?`、`title?`、`anchor?`、`width?`、`height?` | 在目标工作表创建柱形、条形、折线、面积或饼图，并写入数据缓存使其无需重算即可显示。`series` 为 `[{name?, values, categories?}]`；值和分类必须是单行或单列区域（可带表名前缀）。复用并保留已有绘图；饼图只能有一个系列。 |
 | `sparkline` | `sheet?`、`cell`、`dataRange`、`type?`、标记/颜色等参数 | 在单个单元格创建折线/柱形/盈亏迷你图，数据来自单行或单列区域；支持标记、最高/最低/负值/首尾点、坐标轴、隐藏数据及颜色。保留已有 `extLst` 扩展；覆盖同一单元格时移除旧迷你图。 |
+| `autoFitColumns` | `sheet?`、`columns?`、`maxCells?` | 只对 `hash` 或 `truncated` 问题的列推荐并加宽；`wrapClipped` 和可正常溢出的 `overflow` 不会触发加宽，行高不变。 |
+| `autoFitRows` | `sheet?`、`rows?`、`maxHeight?`、`maxCells?` | 为 `wrapClipped` 的换行文本补足行高，`rows` 可限定范围，`maxHeight` 默认 409；不改列宽，合并区按整段行高计算。 |
 
 样式字段（均可选）：`bold`、`italic`、`underline`、`strike`、`size`、`font`、`color`、`bgColor`、`fill`、`border`、`borderColor`、`align`、`valign`、`wrap`、`indent`、`rotation`、`shrink`、`numFmt`、`locked`、`hidden`。
 
 向"有效数字格式为日期/时间"的单元格写入 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:mm:ss` 字符串时，会自动转成正确的 Excel 序列值。
+
+### 换行与版式修复
+
+`wrap:true` 只写入换行标记，**不会自动调整行高**。长文本的推荐顺序是：
+
+1. 设置 `style`：`{wrap:true, valign:"top"}`；
+2. 用 `autoFitRows`（或 `row.heights`）为这些行补足行高；
+3. 检查结果中的 `layoutReview`，必要时调用 `xlsx_analyze`（`include:["layout"]`）或 `xlsx_visual` 复核。
+
+`autoFitColumns` 只处理数值 `###` 或真正被截断的文本，不会为可正常溢出的文本或换行裁切盲目加宽列；`overflow` 只是信息级提示。`xlsx_analyze` 的 `widthSuggestions` 与 `rowHeightSuggestions` 分别给出列宽和行高建议。
+
+每次成功写入后，`xlsx_edit` 与 `xlsx_create` 默认返回紧凑的 `layoutReview`（`issueCounts`、每表前 20 条问题和 `suggestedAction`：`wrapClipped` → `increaseRowHeight`，`hash`/`truncated` → `widenColumn`）。传 `layout:false` 跳过；可用 `layoutMaxIssues` / `layoutMaxCells` 调整每表预算。自动视觉对比的结果也保留 `visual.layout`。
 
 ## 安全与保真
 
@@ -251,7 +265,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 - **旧格式走 Office 引擎**：`.xls`/`.ods` 先由 Host 的 `officeKit` 服务转成 `.xlsx` 再交给 OOXML 引擎；转换可能规范化公式、图表和格式，而且本插件不写 BIFF——编辑 `.xls` 会另存同名 `.xlsx`（可用 `saveAs` 指定路径），源文件保持不动。`.xlsb` 仍不支持；加密和签名工作簿需先解锁或另存副本。
 - **视觉基线按工作簿/工作表/区域/DPI 区分**：改 DPI 或区域会生成独立基线；删除 `.dsh-xlsx/visual` 里的条目会在下次 compare 时重新采集。渲染受 Host Office 引擎限制（单张最多 1600 万像素、32 MiB PNG），且永远不会阻塞编辑。
 - **严格 OOXML** 可读，新增工作表使用严格关系类型；但结构编辑仍可能不被所有编辑器接受，会返回警告。
-- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次 `set` 块 200 000 单元格、行布局操作 50 000 行；不再有单次 200 个 operations 的限制，样式/清除区域与 `cells` 数组也不再有 20 000 单元格上限（在内存中完整处理）。可用 `row.heights` / `column.widths` 映射与 `style.ranges` 做紧凑多区域批量设置，用 `autoFitColumns` 一键应用推荐列宽。
+- 默认限制：单文件 64 MiB、单工作表 XML 96 MiB、单次 `set` 块 200 000 单元格、行布局操作 50 000 行；不再有单次 200 个 operations 的限制，样式/清除区域与 `cells` 数组也不再有 20 000 单元格上限（在内存中完整处理）。可用 `row.heights` / `column.widths` 映射与 `style.ranges` 做紧凑多区域批量设置；`autoFitColumns` 自动加宽被截断的列，`autoFitRows` 为换行文本补足行高。
 
 ## 工作原理
 

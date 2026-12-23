@@ -175,7 +175,8 @@ for (const entry of layoutNarrow.narrowColumns) {
 assert.ok(Array.isArray(narrow))
 assert.ok(narrow.length > 0, 'narrow columns are reported')
 assert.ok(narrow.some(entry => entry.column === 'A'))
-assert.ok(narrow.some(entry => entry.column === 'B'))
+assert.equal(narrow.some(entry => entry.column === 'B'), false, 'overflow-only columns are informational and are not auto-widened')
+assert.ok(layoutNarrow.narrowColumns.some(entry => entry.column === 'B'), 'narrowColumns keeps all issue types for backward compatibility')
 for (const entry of narrow) {
   assert.equal(typeof entry.column, 'string')
   assert.ok(entry.recommendedWidthChars > entry.currentWidthChars, 'recommended width exceeds current width')
