@@ -249,6 +249,15 @@ Every visual result also carries `layout` diagnostics for the sheet (numeric `##
 
 `xlsx_batch` edits up to 100 workbooks in one call. Each file is a full transaction (version guard, backup, atomic write, verification, audit); `continueOnError: false` stops at the first failure and marks the rest `skipped`. `xlsx_audit` reads the JSONL trail with filters for path, session, tool and time, and every entry carries the backup id to restore that version.
 
+## Design, tables, quality gates and rule presets (v1.4)
+
+- **Understand the data**: `xlsx_profile` finds likely headers and table regions (including declared Excel tables), classifies columns, and reports fill rates, distinct values, formula coverage, numeric/date ranges and quality signals (numbers or dates stored as text, duplicate/blank headers, mixed types, error values). `xlsx_inspect include:["theme"]` reads theme colours and fonts.
+- **Produce polished sheets**: `style` accepts `preset` (`title/subtitle/header/subheader/body/input/formula/total/note/warning/success/error/kpi/zebra`); `styleFrom` copies an existing cell style; `formatTable` with `preset: business|finance|minimal` applies header/body/zebra/total styling, base widths, freeze, filter, auto-fit and optional print setup in one operation.
+- **Native tables**: `table` supports `action: create|update|resize|rename|delete` with real headers, auto filter, table style, banded rows, totals metadata and `totalsFunctions`. Formula parsing/evaluation supports common structured references such as `Table[Column]`, `[#Headers]`, `[#Data]`, `[#Totals]`, `[#All]` and `[@Column]`.
+- **Trustworthy formulas**: `xlsx_analyze mode:"delivery"` combines formula error values, parse/circular errors, formula-pattern outliers, stale caches, data-quality issues, layout risks and hard-coded values into `pass/warn/block/not-checked` findings; `visual:true` attaches a rendered check. `xlsx_calc` adds `assertions` and `cases` for repeatable expected-result what-if tests.
+- **Safer edits**: `append` fills formulas down and expands adjacent validation/conditional-format ranges when safe; `sort`/`dedupe` auto-detect a high-confidence header when `hasHeader` is omitted and protect trailing Total/合计-style rows.
+- **Charts and business rules**: `chart` updates/deletes existing charts and supports series colours, data labels, legends, axis titles/scales/number formats, gridlines, stacking, combo plots and secondary axes. `conditionalFormat` adds duplicate/unique/blanks/errors/top10/bottom10/aboveAverage/textContains/dateWithinDays presets, custom thresholds and `action: remove|replace`; `dataValidation` adds `dropdown/numberRange/dateRange/required` templates.
+
 ## Limits
 
 - **Default routing is prompt guidance, not hard isolation.** The skill and system prompt strongly steer the model to the `xlsx_*` tools, but it can still choose another path in unusual cases; if Python must be impossible, use a dedicated preset that removes the shell tools and restricts `load_workspace_dependencies`.

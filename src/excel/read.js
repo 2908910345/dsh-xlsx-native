@@ -11,6 +11,7 @@ import { evaluateWorkbook } from './evaluate.js'
 import { parseRange, clampRangeToCells, formatRange, rangeCellCount, rangesOverlap } from './refs.js'
 import { readComments, readConditionalFormats, readHyperlinks, readLayout, readMerged, readTables, readValidations, scanSheetCells, sheetMeta, usedRange } from './sheet.js'
 import { readPageSetup } from './page.js'
+import { readWorkbookTheme } from './design.js'
 import { cleanNumber, serialToIso } from './values.js'
 
 /**
@@ -98,6 +99,9 @@ export function inspectWorkbook(workbook, args, file) {
       result.styles = { error: error instanceof Error ? error.message : String(error) }
     }
   }
+  if (include.has('theme')) {
+    result.theme = readWorkbookTheme(workbook)
+  }
   result.warnings = [...workbook.warnings]
   if (workbook.hasMacros) {
     result.warnings.push('This workbook contains a VBA project. Macros are preserved byte for byte and never executed.')
@@ -115,7 +119,7 @@ export function inspectWorkbook(workbook, args, file) {
   }
   result.hints = {
     read: 'Call xlsx_read with a sheet and range to see values, formulas and styles.',
-    verify: 'For a visual check, use the built-in office_render tool after loading the office skill.',
+    verify: 'Use xlsx_visual to render and inspect the workbook, and xlsx_analyze mode:"delivery" for a read-only readiness gate.',
   }
   return result
 }

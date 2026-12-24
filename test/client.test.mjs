@@ -62,8 +62,8 @@ const ctx = {
 module.apply(ctx)
 
 const views = new Map(registered.filter(item => item?.options).map(item => [item.options.key, item.component]))
-assert.equal(views.size, 13)
-for (const key of ['xlsx_read', 'xlsx_inspect', 'xlsx_calc', 'xlsx_edit', 'xlsx_create', 'xlsx_batch', 'xlsx_backup', 'xlsx_audit', 'xlsx_visual', 'xlsx_convert', 'xlsx_job', 'xlsx_export', 'xlsx_analyze']) {
+assert.equal(views.size, 14)
+for (const key of ['xlsx_read', 'xlsx_inspect', 'xlsx_profile', 'xlsx_calc', 'xlsx_edit', 'xlsx_create', 'xlsx_batch', 'xlsx_backup', 'xlsx_audit', 'xlsx_visual', 'xlsx_convert', 'xlsx_job', 'xlsx_export', 'xlsx_analyze']) {
   assert.ok(views.has(key), `missing view for ${key}`)
 }
 
@@ -82,6 +82,7 @@ const propsFor = (toolName, payload) => ({
 const samples = {
   xlsx_read: { values: [[1, 'a', null], [2, 'b', true]], types: [['number', 'text', 'text'], ['number', 'text', 'boolean']], sheet: 'Sales', range: 'A1:C2' },
   xlsx_inspect: { file: { path: '/work/a.xlsx' }, sheets: [{ name: 'Sales', usedRange: 'A1:C20' }, { name: 'Data', usedRange: 'A1:B2' }], features: { tables: 1, charts: 2 } },
+  xlsx_profile: { ok: true, file: { path: '/work/a.xlsx' }, sheets: [{ name: 'Sales', primary: { range: 'A2:G20', headerRow: 2, confidence: 'high' }, issues: [{ code: 'NUMBERS_AS_TEXT' }] }] },
   xlsx_calc: { file: { path: '/work/a.xlsx' }, checked: 3, mismatch: [{ sheet: 'Sales', ref: 'A1', formula: '=1+2', cached: 3, computed: 4 }], unsupportedCount: 0 },
   xlsx_edit: {
     ok: true, path: '/work/a.xlsx', version: 'abc', backup: 'C:/work/.dsh-xlsx/backups/x/a.bak.xlsx',
@@ -113,6 +114,16 @@ for (const [key, payload] of Object.entries(samples)) {
   assert.ok(element && typeof element.type === 'function', `${key} must render a component`)
   const rendered = element.type(element.props)
   assert.ok(rendered !== undefined && rendered !== null, `${key} rendered nothing`)
+}
+
+// Delivery mode has its own summary shape.
+{
+  const component = views.get('xlsx_analyze')
+  const element = component(propsFor('xlsx_analyze', {
+    ok: true, mode: 'delivery', file: { path: '/work/a.xlsx' },
+    delivery: { status: 'warn', summary: { block: 0, warn: 1, notChecked: 1 }, notChecked: ['visual check not run'] },
+  }))
+  assert.ok(element.type(element.props))
 }
 
 // A structured error payload renders the error card, not a crash.

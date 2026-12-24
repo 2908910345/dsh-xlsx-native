@@ -22,7 +22,7 @@ const ctx = {
   },
 }
 const dispose = registerTools(ctx, {})
-const expectedNames = ['xlsx_inspect', 'xlsx_read', 'xlsx_create', 'xlsx_edit', 'xlsx_job', 'xlsx_calc', 'xlsx_backup', 'xlsx_batch', 'xlsx_visual', 'xlsx_audit', 'xlsx_export', 'xlsx_analyze', 'xlsx_convert']
+const expectedNames = ['xlsx_inspect', 'xlsx_read', 'xlsx_profile', 'xlsx_create', 'xlsx_edit', 'xlsx_job', 'xlsx_calc', 'xlsx_backup', 'xlsx_batch', 'xlsx_visual', 'xlsx_audit', 'xlsx_export', 'xlsx_analyze', 'xlsx_convert']
 assert.equal(calls.length, expectedNames.length)
 assert.deepEqual(calls.map(tool => tool.name).sort(), [...expectedNames].sort())
 for (const tool of calls) {

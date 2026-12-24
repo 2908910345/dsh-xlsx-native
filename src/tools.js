@@ -32,9 +32,11 @@ import { openWorkbook } from './excel/workbook.js'
 import { backupDirectory, auditFile } from './excel/workspace.js'
 import { analyzeWorkbook } from './excel/analyze.js'
 import { analyzeSheetLayout } from './excel/layout.js'
+import { profileWorkbook } from './excel/profile.js'
+import { qualityWorkbook } from './excel/quality.js'
 import { convertToPdf, recalculateWithOffice } from './excel/office.js'
 import { scanSheetCells, usedRange } from './excel/sheet.js'
-import { clampRangeToCells, parseRange } from './excel/refs.js'
+import { clampRangeToCells, formatCellRef, parseCellRef, parseRange } from './excel/refs.js'
 
 const XLSX_FAMILY = new Set(['.xlsx', '.xlsm', '.xltx', '.xltm'])
 const READABLE = new Set([...XLSX_FAMILY, '.xls', '.ods'])
@@ -51,13 +53,14 @@ const jobs = new Map()
 const requestJobs = new Map()
 let jobCounter = 0
 
-const STYLE_DESCRIPTION = 'Compact style object. Recognized fields: bold, italic, underline, strike, size, font (name), color, bgColor, fill ("solid" or a color), border ("thin" or {left/right/top/bottom: "thin #RRGGBB"}), borderColor (paired with border), align (general/left/right/center/fill/justify/centerContinuous/distributed), valign (top/center/middle/bottom/justify/distributed), wrap (boolean; pair with row height or autoFitRows), indent, rotation (0-180), shrink, numFmt (format code such as "0.00%" or "yyyy-mm-dd"), locked, hidden.'
+const STYLE_DESCRIPTION = 'Compact style object. Recognized fields: preset (title, subtitle, header, subheader, body, input, formula, total, note, warning, success, error, kpi, zebra), bold, italic, underline, strike, size, font (name), color, bgColor, fill ("solid" or a color), border ("thin" or {left/right/top/bottom: "thin #RRGGBB"}), borderColor (paired with border), align (general/left/right/center/fill/justify/centerContinuous/distributed), valign (top/center/middle/bottom/justify/distributed), wrap (boolean; pair with row height or autoFitRows), indent, rotation (0-180), shrink, numFmt (format code such as "0.00%" or "yyyy-mm-dd"), locked, hidden. Explicit fields override a preset.'
 
 const STYLE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   description: STYLE_DESCRIPTION,
   properties: {
+    preset: { type: 'string', description: 'Semantic style preset: title, subtitle, header, subheader, body, input, formula, total, note, warning, success, error, kpi or zebra. Explicit fields override preset values.' },
     bold: { type: 'boolean' },
     italic: { type: 'boolean' },
     underline: { oneOf: [{ type: 'boolean' }, { type: 'string', enum: ['single', 'double', 'singleAccounting', 'doubleAccounting'] }] },
@@ -90,6 +93,25 @@ const STYLE_SCHEMA = {
     locked: { type: 'boolean' },
     hidden: { type: 'boolean' },
   },
+}
+
+const DATA_LABELS_SCHEMA = {
+  oneOf: [
+    { type: 'boolean' },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        showValue: { type: 'boolean' },
+        showSeriesName: { type: 'boolean' },
+        showCategoryName: { type: 'boolean' },
+        showLegendKey: { type: 'boolean' },
+        position: { type: 'string', enum: ['center', 'top', 'bottom', 'left', 'right', 'insideEnd', 'outsideEnd', 'insideBase', 'bestFit'] },
+        numFmt: { type: 'string', description: 'Number format code for the data labels.' },
+      },
+    },
+  ],
+  description: 'chart: show data labels globally or for one series. Boolean true shows values; an object selects value/series/category/legend text, position and number format.',
 }
 
 /* ------------------------------------------------------------------ */
@@ -805,7 +827,7 @@ function buildOperationSchema() {
     additionalProperties: false,
     required: ['op'],
     properties: {
-      op: { type: 'string', enum: ['set', 'style', 'clear', 'merge', 'unmerge', 'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze', 'autofilter', 'layout', 'sheet', 'defineName', 'dataValidation', 'conditionalFormat', 'protect', 'hyperlink', 'comment', 'pageSetup', 'chart', 'sparkline', 'autoFitColumns', 'autoFitRows'], description: 'Operation kind.' },
+      op: { type: 'string', enum: ['set', 'style', 'styleFrom', 'formatTable', 'clear', 'merge', 'unmerge', 'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze', 'autofilter', 'layout', 'sheet', 'defineName', 'dataValidation', 'conditionalFormat', 'protect', 'hyperlink', 'comment', 'pageSetup', 'table', 'chart', 'sparkline', 'autoFitColumns', 'autoFitRows'], description: 'Operation kind.' },
       sheet: { type: 'string', description: 'Target worksheet name or zero-based index. Omit for the first visible worksheet. For the sheet operation, use name instead.' },
       range: { type: 'string', description: 'A1 range for set/style/clear/merge/unmerge/autofilter. autofilter: omit range (or pass remove:true) to remove the filter.' },
       values: { type: 'array', items: { type: 'array' }, description: 'set: 2D values starting at range top-left; null/undefined cells are skipped. ISO date strings such as "2024-01-01" are automatically stored as Excel date serials with a date format; pass valueType:"text" to keep them as text.' },
@@ -846,7 +868,13 @@ function buildOperationSchema() {
           },
         },
       },
-      style: { ...STYLE_SCHEMA, description: `Style object applied to written cells or the whole range for the style operation. ${STYLE_DESCRIPTION}` },
+      style: {
+        oneOf: [
+          STYLE_SCHEMA,
+          { type: 'string', description: 'table: OOXML table style name such as TableStyleMedium9.' },
+        ],
+        description: `style/set/formatTable: style object applied to cells or ranges. table: table style name. ${STYLE_DESCRIPTION}`,
+      },
       mode: { type: 'string', enum: ['merge', 'replace'], description: 'style/column/row: merge (default) keeps existing properties (for column/row, the dimension default style); replace starts from the default style.' },
       ranges: {
         type: 'array',
@@ -873,13 +901,13 @@ function buildOperationSchema() {
       defaultColWidth: { type: 'number', description: 'layout: default column width.' },
       showGridLines: { type: 'boolean', description: 'layout: show or hide grid lines.' },
       tabColor: { type: 'string', description: 'layout: tab color (#RRGGBB or theme:N); use "none" to clear.' },
-      action: { type: 'string', enum: ['add', 'rename', 'delete', 'move', 'duplicate'], description: 'sheet: action. rename also rewrites formulas, defined names, internal hyperlinks, chart series and validation formulas that referenced the old name.' },
-      name: { type: 'string', description: 'sheet: existing worksheet name for rename/delete/move/duplicate; new worksheet name for add.' },
+      action: { type: 'string', enum: ['add', 'create', 'update', 'resize', 'rename', 'delete', 'move', 'duplicate', 'replace', 'remove'], description: 'sheet: add/rename/delete/move/duplicate; table: create(default)/update/resize/rename/delete; chart: add(default)/update/delete; conditionalFormat: add(default)/replace/remove.' },
+      name: { type: 'string', description: 'sheet: existing worksheet name or new name; table: new table name; chart series: series name; assertion/scenario: optional label.' },
       newName: { type: 'string', description: 'sheet rename/duplicate: new name.' },
       index: { type: 'integer', description: 'sheet add/move/duplicate: zero-based target position.' },
       localSheet: { description: 'defineName: optional worksheet name (or index) for a sheet-local name.', oneOf: [{ type: 'string' }, { type: 'integer' }] },
       refersTo: { type: 'string', description: 'defineName: formula/reference the name points to, such as Sales!$B$2:$B$100.' },
-      table: { description: 'append: extend this table (name or true for the first table on the sheet) when the appended rows belong to it.', oneOf: [{ type: 'string' }, { type: 'boolean' }] },
+      table: { description: 'append: extend an existing table (name or true for the first table on the sheet). table operation: existing table name for update/resize/rename/delete, or optional name for create.', oneOf: [{ type: 'string' }, { type: 'boolean' }] },
       keys: {
         type: 'array',
         description: 'sort/dedupe: key columns in priority order. A key column is a letter ("B") or a 1-based offset inside range.',
@@ -892,7 +920,7 @@ function buildOperationSchema() {
           },
         },
       },
-      hasHeader: { type: 'boolean', description: 'sort/dedupe: keep the first row of range as a header and do not move or compare it.' },
+      hasHeader: { type: 'boolean', description: 'sort/dedupe/formatTable: keep the first row as a header. For sort/dedupe, omit to auto-detect a high-confidence header; true/false makes the intent explicit.' },
       keep: { type: 'string', enum: ['first', 'last'], description: 'dedupe: which duplicate row to keep (default first).' },
       find: { type: 'string', description: 'replace: literal text (or regular expression when regex is true).' },
       replace: { type: 'string', description: 'replace: replacement text (empty clears the match).' },
@@ -900,7 +928,7 @@ function buildOperationSchema() {
       matchCase: { type: 'boolean', description: 'replace: case-sensitive matching (default false).' },
       regex: { type: 'boolean', description: 'replace: treat find as a regular expression.' },
       wholeCell: { type: 'boolean', description: 'replace: match only when the entire cell text equals find.' },
-      type: { type: 'string', description: 'dataValidation: list, whole, decimal, date, time, textLength, custom or any. conditionalFormat: expression, cellIs, colorScale, dataBar or iconSet. sparkline: line (default), column or winLoss.' },
+      type: { type: 'string', description: 'dataValidation: list, whole, decimal, date, time, textLength, custom or any. conditionalFormat: expression, cellIs, colorScale, dataBar, iconSet, duplicateValues, uniqueValues, containsBlanks, notContainsBlanks, containsErrors, notContainsErrors, top10, aboveAverage or containsText (prefer preset/predicate). sparkline: line (default), column or winLoss.' },
       operator: { type: 'string', description: 'dataValidation comparison operator (between, notBetween, equal, notEqual, greaterThan, lessThan, greaterThanOrEqual, lessThanOrEqual) or the same set for conditionalFormat cellIs.' },
       list: { type: 'array', items: { type: 'string' }, description: 'dataValidation type "list": dropdown options; encoded as a quoted comma list (use formula1 for a range reference instead).' },
       formula1: { type: 'string', description: 'dataValidation: first formula/value (for list either "a,b" or a range reference). conditionalFormat expression: condition formula; cellIs: comparison value formula.' },
@@ -922,13 +950,13 @@ function buildOperationSchema() {
       enabled: { type: 'boolean', description: 'protect: true (default) add sheet protection, false remove it.' },
       password: { type: 'string', description: 'protect: optional worksheet password (legacy Excel hash).' },
       allow: { type: 'array', items: { type: 'string' }, description: 'protect: permissions to leave allowed, e.g. ["sort","autoFilter","selectLockedCells","selectUnlockedCells"]. Default allows selection, sorting and filtering.' },
-      remove: { type: 'boolean', description: 'protect: true removes sheet protection (same as enabled:false). comment: true removes the comment at ref. autofilter: true removes the worksheet auto filter (same as omitting range).' },
+      remove: { type: 'boolean', description: 'protect: true removes sheet protection (same as enabled:false). comment: true removes the comment at ref. autofilter: true removes the worksheet auto filter (same as omitting range). conditionalFormat: true removes all rules touching range.' },
       ref: { type: 'string', description: 'hyperlink: target cell reference such as A1. comment: cell reference when using the single-ref form with text/remove.' },
       url: { type: 'string', description: 'hyperlink: external URL target.' },
       location: { type: 'string', description: 'hyperlink: internal target such as "目录!A1" or "\'报价\'!B2" (navigation inside the workbook).' },
       display: { type: 'string', description: 'hyperlink: optional display text.' },
       tooltip: { type: 'string', description: 'hyperlink: optional tooltip.' },
-      text: { type: 'string', description: 'comment: comment text for the single-ref form (use "" with remove:true or text:null to delete).' },
+      text: { type: 'string', description: 'comment: note text (use "" with remove:true or text:null to delete). conditionalFormat preset textContains: substring to match.' },
       author: { type: 'string', description: 'comment: optional author for the single-ref form (default DSH).' },
       orientation: { type: 'string', enum: ['portrait', 'landscape'], description: 'pageSetup: page orientation.' },
       paperSize: { type: 'integer', description: 'pageSetup: paper size code (1 Letter, 5 Legal, 8 A3, 9 A4, 11 A5, ... 1-118).' },
@@ -991,18 +1019,22 @@ function buildOperationSchema() {
       printTitlesRows: { type: 'string', description: 'pageSetup: rows repeated on each printed page, such as "1:2"; pass "" to clear.' },
       printTitlesColumns: { type: 'string', description: 'pageSetup: columns repeated on each printed page, such as "A:B"; pass "" to clear.' },
       chartType: { type: 'string', enum: ['column', 'bar', 'line', 'area', 'pie'], description: 'chart: chart family (column = vertical bars, bar = horizontal bars, line, area, pie).' },
-      title: { type: 'string', description: 'chart: optional chart title.' },
+      title: { type: 'string', description: 'chart: optional chart title (empty string lets the application auto-title).' },
       series: {
         type: 'array',
-        description: 'chart: one or more series. Each has values (a single-row or single-column range) and optional name and categories. Pie takes exactly one series.',
+        description: 'chart: one or more series. Each has values (single-row or single-column range; required when adding a series), optional name/categories, color, smooth, dataLabels, type (column/bar/line/area for combo plots) and axis (primary/secondary). Pie takes exactly one series.',
         items: {
           type: 'object',
           additionalProperties: false,
-          required: ['values'],
           properties: {
             name: { type: 'string', description: 'Series name.' },
             values: { type: 'string', description: 'Single-row or single-column A1 range with the series values, optionally sheet-qualified.' },
             categories: { type: 'string', description: 'Optional single-row/column range with category labels; overrides chart categories for this series.' },
+            color: { type: 'string', description: 'Series color (#RRGGBB, named color, theme:N or indexed:N).' },
+            smooth: { type: 'boolean', description: 'Smooth this line series.' },
+            dataLabels: DATA_LABELS_SCHEMA,
+            type: { type: 'string', enum: ['column', 'bar', 'line', 'area'], description: 'Series chart type for a combo plot.' },
+            axis: { type: 'string', enum: ['primary', 'secondary'], description: 'Value axis for this series; secondary adds a right-hand value axis.' },
           },
         },
       },
@@ -1025,6 +1057,62 @@ function buildOperationSchema() {
       lastColor: { type: 'string', description: 'sparkline: last point color.' },
       highColor: { type: 'string', description: 'sparkline: high point color.' },
       lowColor: { type: 'string', description: 'sparkline: low point color.' },
+      from: { type: 'string', description: 'styleFrom: source cell such as "A1" or "Sales!A1" whose exact style is copied to range.' },
+      preset: { type: 'string', description: 'formatTable: visual preset business (default), finance or minimal. conditionalFormat: rule preset name (alias of predicate): duplicates, unique, blanks, notBlanks, errors, notErrors, top10, bottom10, aboveAverage, belowAverage, textContains, dateWithinDays. For cell styles put preset inside the style object.' },
+      predicate: { type: 'string', description: 'conditionalFormat preset alias. One of duplicates, unique, blanks, notBlanks, errors, notErrors, top10, bottom10, aboveAverage, belowAverage, textContains, dateWithinDays. preset is an alias for this field.' },
+      thresholds: {
+        type: 'array',
+        description: 'conditionalFormat colorScale/dataBar/iconSet thresholds. Each entry is {type:"min"|"max"|"num"|"percent"|"percentile"|"formula", value?:number|string}. Counts must match the colors/icons; min/max omit value.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['type'],
+          properties: {
+            type: { type: 'string', enum: ['min', 'max', 'num', 'percent', 'percentile', 'formula'] },
+            value: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+          },
+        },
+      },
+      template: { type: 'string', enum: ['dropdown', 'numberRange', 'dateRange', 'required'], description: 'dataValidation template: dropdown (list/source), numberRange (min/max, optional integer:true), dateRange (min/max), required (non-empty text).' },
+      source: { description: 'dataValidation dropdown source: an A1 range string, a formula, or an array of option strings.', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      min: { description: 'dataValidation numberRange/dateRange lower bound: number, ISO date or formula/reference.', oneOf: [{ type: 'number' }, { type: 'string' }] },
+      max: { description: 'dataValidation numberRange/dateRange upper bound: number, ISO date or formula/reference.', oneOf: [{ type: 'number' }, { type: 'string' }] },
+      integer: { type: 'boolean', description: 'dataValidation numberRange: true uses whole-number validation.' },
+      days: { type: 'number', description: 'conditionalFormat dateWithinDays: look-ahead window in days (positive finite number).' },
+      rank: { type: 'integer', description: 'conditionalFormat top10/bottom10: number of items (1-1000, default 10).' },
+      percent: { type: 'boolean', description: 'conditionalFormat top10/bottom10: rank as a percentage of the range.' },
+      minLength: { type: 'integer', description: 'conditionalFormat dataBar: minimum bar length percentage (0-100).' },
+      maxLength: { type: 'integer', description: 'conditionalFormat dataBar: maximum bar length percentage (0-100).' },
+      zebra: { type: 'boolean', description: 'formatTable: apply alternating row shading (default true).' },
+      totalsRow: { type: 'boolean', description: 'formatTable: style the last row as a total row (default false).' },
+      autoFilter: { type: 'boolean', description: 'formatTable: add an auto filter for the data body (default true with a header).' },
+      freezeHeader: { type: 'boolean', description: 'formatTable: freeze rows above the header and columns left of it (default true with a header).' },
+      fitColumns: { type: 'boolean', description: 'formatTable: run autoFitColumns after styling (default true).' },
+      fitRows: { type: 'boolean', description: 'formatTable: run autoFitRows after styling (default true).' },
+      print: { type: 'boolean', description: 'formatTable: add print-ready landscape/fit-to-width/repeat-header page setup (default false).' },
+      numberFormats: { type: 'object', additionalProperties: { type: 'string' }, description: 'formatTable: explicit number formats keyed by column letter or header name, e.g. {D:"$#,##0.00"}.' },
+      autoFormulas: { type: 'boolean', description: 'append: copy formulas from the row above into appended cells that have no explicit value/formula (default true).' },
+      showHeader: { type: 'boolean', description: 'table create: treat the first range row as a header row (default true).' },
+      showFirstColumn: { type: 'boolean', description: 'table: emphasize the first column.' },
+      showLastColumn: { type: 'boolean', description: 'table: emphasize the last column.' },
+      showRowStripes: { type: 'boolean', description: 'table: banded rows (default true).' },
+      showColumnStripes: { type: 'boolean', description: 'table: banded columns (default false).' },
+      showTotals: { type: 'boolean', description: 'table: show/mark a totals row. The table range must already include that last row; use totalsFunctions to set per-column aggregation metadata.' },
+      totalsFunctions: { type: 'object', additionalProperties: { type: 'string' }, description: 'table: metadata mapping header name or column letter to sum/count/average/max/min for totalsRowFunction.' },
+      chart: { type: 'integer', description: 'chart update/delete: one-based position of the chart among chart frames on the worksheet (default 1).' },
+      legend: { type: 'string', enum: ['none', 'right', 'left', 'top', 'bottom'], description: 'chart: legend position; none removes the legend.' },
+      grouping: { type: 'string', enum: ['clustered', 'stacked', 'percentStacked', 'standard'], description: 'chart: grouping for bar/column/line/area plots (column/area clustered maps to standard for line/area).' },
+      showGridlines: { type: 'boolean', description: 'chart: show or hide the primary value-axis major gridlines.' },
+      xAxisTitle: { type: 'string', description: 'chart: category-axis title.' },
+      yAxisTitle: { type: 'string', description: 'chart: value-axis title.' },
+      yAxisMin: { type: 'number', description: 'chart: primary value-axis minimum.' },
+      yAxisMax: { type: 'number', description: 'chart: primary value-axis maximum.' },
+      yAxisNumFmt: { type: 'string', description: 'chart: primary value-axis number format code.' },
+      xAxisNumFmt: { type: 'string', description: 'chart: category-axis number format code.' },
+      gapWidth: { type: 'integer', description: 'chart: bar/column/area gap width percentage (0-500).' },
+      overlap: { type: 'integer', description: 'chart: bar/column/area overlap percentage (-100..100).' },
+      smooth: { type: 'boolean', description: 'chart: smooth line series (line charts).' },
+      dataLabels: DATA_LABELS_SCHEMA,
       maxCells: { type: 'integer', description: 'autoFitColumns/autoFitRows: maximum cells to scan for layout recommendations (default 200000).' },
       maxHeight: { type: 'number', description: 'autoFitRows: maximum row height in points (0-409, default 409). Capped rows still clip and are reported in warnings.' },
     },
@@ -1051,6 +1139,7 @@ export function registerTools(ctx, config = {}) {
 
   disposers.push(ctx.tools.register(inspectTool(ctx, config, descriptions, titles)))
   disposers.push(ctx.tools.register(readTool(ctx, config, descriptions, titles)))
+  disposers.push(ctx.tools.register(profileTool(ctx, config, descriptions, titles)))
   disposers.push(ctx.tools.register(createTool(ctx, config, descriptions, titles)))
   disposers.push(ctx.tools.register(editTool(ctx, config, descriptions, titles)))
   disposers.push(ctx.tools.register(jobTool(ctx, config, descriptions, titles)))
@@ -1138,8 +1227,8 @@ function inspectTool(ctx, config, descriptions, titles) {
         sheet: { type: 'string', description: 'Optional exact worksheet name; omit to inspect every sheet.' },
         include: {
           type: 'array',
-          description: 'Optional sections: summary, sheets, namedRanges, features, styles, warnings. Default: summary, sheets, warnings.',
-          items: { type: 'string', enum: ['summary', 'sheets', 'namedRanges', 'features', 'styles', 'warnings'] },
+          description: 'Optional sections: summary, sheets, namedRanges, features, styles, theme, warnings. Default: summary, sheets, warnings.',
+          items: { type: 'string', enum: ['summary', 'sheets', 'namedRanges', 'features', 'styles', 'theme', 'warnings'] },
         },
         maxStyles: { type: 'integer', description: 'Maximum number of distinct style samples to return (default 40, max 200).' },
       },
@@ -1199,6 +1288,44 @@ function readTool(ctx, config, descriptions, titles) {
         value.converted = true
       }
       return value
+    }),
+  }
+}
+
+function profileTool(ctx, config, descriptions, titles) {
+  return {
+    name: 'xlsx_profile',
+    description: descriptions.xlsx_profile,
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: 'Workbook path, absolute or relative to the session working directory.' },
+        sheet: { type: 'string', description: 'Optional worksheet name or zero-based index; default profiles every worksheet.' },
+        range: { type: 'string', description: 'Optional A1 range to profile on one worksheet (requires sheet, or a sheet-qualified range).' },
+        maxRows: { type: 'integer', description: 'Maximum rows scanned per sheet (default 50000, max 200000).' },
+        maxColumns: { type: 'integer', description: 'Maximum columns scanned per sheet (default 80, max 500).' },
+        maxDistinct: { type: 'integer', description: 'Maximum distinct values retained per column before counts are capped (default 25, max 200).' },
+      },
+    },
+    output: { schema: {}, render: (_args, value) => renderJson(value) },
+    presentCall: args => fileCard('read', `${titles.profile} ${path.basename(String(args?.path ?? 'workbook'))}`, args?.path),
+    execute: run(config, async (args, exec) => {
+      const loaded = await loadWorkbook(ctx, exec, args, config)
+      const profile = profileWorkbook(loaded.workbook, {
+        sheet: args.sheet,
+        range: args.range,
+        maxRows: args.maxRows,
+        maxColumns: args.maxColumns,
+        maxDistinct: args.maxDistinct,
+      })
+      return {
+        ok: true,
+        file: fileInfoOf(loaded),
+        ...(loaded.converted ? { convertedFrom: loaded.filePath, sourceFormat: loaded.extension.slice(1), warnings: loaded.conversionWarnings } : {}),
+        ...profile,
+      }
     }),
   }
 }
@@ -1394,6 +1521,131 @@ function sameCalcValue(left, right) {
   }
   if (typeof left === 'object' && typeof right === 'object') return JSON.stringify(left) === JSON.stringify(right)
   return left === right
+}
+
+/**
+ * Validate and run one assertion set against a workbook view. Assertions are
+ * intentionally read-only and always evaluate the full workbook so a cell
+ * outside the display range can still be checked.
+ */
+function runAssertionSet(workbook, assertions, label) {
+  if (!Array.isArray(assertions) || assertions.length === 0) {
+    fail('INVALID_ARGUMENT', `${label} needs a non-empty assertions array`)
+  }
+  const normalized = assertions.map((entry, position) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} must be an object with sheet, ref and expected`)
+    }
+    if (typeof entry.sheet !== 'string' && typeof entry.sheet !== 'number') {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} needs a sheet name or index`)
+    }
+    if (typeof entry.ref !== 'string' || entry.ref.trim() === '') {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} needs a cell ref such as B2`)
+    }
+    let parsed
+    try { parsed = parseCellRef(entry.ref) } catch (error) {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} has invalid ref "${entry.ref}": ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!Object.hasOwn(entry, 'expected')) {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} needs an expected value (number, string, boolean, null or {error:"#DIV/0!"})`)
+    }
+    if (entry.expected !== null && typeof entry.expected === 'object'
+      && (Array.isArray(entry.expected) || typeof entry.expected.error !== 'string')) {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} expected object must look like {"error":"#DIV/0!"}`)
+    }
+    const tolerance = entry.tolerance === undefined ? 1e-9 : Number(entry.tolerance)
+    if (!Number.isFinite(tolerance) || tolerance < 0) {
+      fail('INVALID_ARGUMENT', `${label} assertion ${position + 1} tolerance must be a non-negative finite number`)
+    }
+    return {
+      name: typeof entry.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : `assertion ${position + 1}`,
+      sheet: entry.sheet,
+      ref: formatCellRef(parsed.row, parsed.col),
+      expected: entry.expected,
+      tolerance,
+    }
+  })
+  const evaluated = evaluateWorkbook(workbook, { maxCells: 2_000_000 })
+  const calculated = new Map()
+  for (const entry of evaluated.calculated) calculated.set(`${entry.sheet}\u0000${entry.ref}`, entry.value)
+  const unsupported = new Map()
+  for (const entry of evaluated.unsupported) unsupported.set(`${entry.sheet}\u0000${entry.ref}`, entry.reason)
+
+  const results = normalized.map(assertion => {
+    let sheet
+    try { sheet = workbook.findSheet(assertion.sheet) }
+    catch (error) {
+      return {
+        name: assertion.name, sheet: assertion.sheet, ref: assertion.ref,
+        expected: assertion.expected, actual: null, passed: false,
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+    if (sheet.kind !== 'worksheet') {
+      return {
+        name: assertion.name, sheet: sheet.name, ref: assertion.ref,
+        expected: assertion.expected, actual: null, passed: false,
+        reason: `sheet "${sheet.name}" is a ${sheet.kind}, not a cell worksheet`,
+      }
+    }
+    const key = `${sheet.name}\u0000${assertion.ref}`
+    let actual
+    let unsupportedReason
+    if (calculated.has(key)) actual = calculated.get(key)
+    else {
+      const read = readWorkbookRange(workbook, {
+        sheet: sheet.name, range: assertion.ref, include: ['formulas'], styleDetail: 'none', maxCells: 1,
+      }, { path: '<assertion>', bytes: 0, version: '' })
+      if (read.formulas !== undefined && Object.hasOwn(read.formulas, assertion.ref)) {
+        unsupportedReason = unsupported.get(key) ?? 'formula was not evaluated (possibly beyond the calculation scan cap)'
+      } else actual = read.values?.[0]?.[0] ?? null
+    }
+    if (unsupportedReason !== undefined) {
+      return {
+        name: assertion.name, sheet: sheet.name, ref: assertion.ref,
+        expected: assertion.expected, actual: null, passed: false,
+        reason: `formula not evaluated: ${unsupportedReason}`,
+      }
+    }
+    let passed
+    const actualIsError = actual !== null && typeof actual === 'object' && typeof actual.error === 'string'
+    const expectedIsError = assertion.expected !== null && typeof assertion.expected === 'object'
+    if (actualIsError || expectedIsError) {
+      passed = actualIsError && expectedIsError
+        ? actual.error === assertion.expected.error
+        : actualIsError && typeof assertion.expected === 'string' && actual.error === assertion.expected
+    } else if (typeof actual === 'number' && typeof assertion.expected === 'number') {
+      passed = Math.abs(actual - assertion.expected) <= assertion.tolerance
+    } else {
+      passed = actual === assertion.expected
+    }
+    return {
+      name: assertion.name, sheet: sheet.name, ref: assertion.ref,
+      expected: assertion.expected, actual, passed, tolerance: assertion.tolerance,
+      ...(passed ? {} : { reason: 'actual value does not match expected' }),
+    }
+  })
+  const passed = results.filter(result => result.passed).length
+  return {
+    label,
+    total: results.length,
+    passed,
+    failed: results.length - passed,
+    ok: passed === results.length,
+    results,
+  }
+}
+
+/**
+ * Build a fresh in-memory workbook view with optional what-if inputs.
+ * @param {any} loaded
+ * @param {any[]|undefined} overrides
+ */
+function scenarioWorkbook(loaded, overrides) {
+  if (overrides === undefined || (Array.isArray(overrides) && overrides.length === 0)) return loaded.workbook
+  const simulated = openWorkbook(loaded.workbook.save().buffer, { filePath: loaded.filePath })
+  applyWhatIfOverrides({ ...loaded, workbook: simulated }, overrides)
+  return openWorkbook(simulated.save().buffer, { filePath: loaded.filePath })
 }
 
 /**
@@ -1675,6 +1927,63 @@ function calcTool(ctx, config, descriptions, titles) {
             },
           },
         },
+        assertions: {
+          type: 'array',
+          description: 'Optional expected-result assertions against the base workbook (or after top-level overrides). Each entry is {sheet, ref, expected, tolerance?, name?}; expected can be a number, string, boolean, null or {"error":"#DIV/0!"}. Use together with cases for regression-style tests. Read-only and incompatible with persist.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['sheet', 'ref', 'expected'],
+            properties: {
+              sheet: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'Worksheet name or zero-based index.' },
+              ref: { type: 'string', description: 'Cell reference such as D5.' },
+              expected: { description: 'Expected scalar value, or {"error":"#DIV/0!"}. Numbers are compared with tolerance (default 1e-9).' },
+              tolerance: { type: 'number', description: 'Absolute numeric tolerance (default 1e-9).' },
+              name: { type: 'string', description: 'Optional assertion label.' },
+            },
+          },
+        },
+        cases: {
+          type: 'array',
+          description: 'Optional independent what-if scenarios. Each case applies its overrides to a fresh in-memory copy, evaluates the whole workbook and checks its assertions. Returns per-case passed/failed details; nothing is written.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['assertions'],
+            properties: {
+              name: { type: 'string', description: 'Scenario label.' },
+              overrides: {
+                type: 'array',
+                description: 'Inputs for this scenario ({sheet, ref, value} entries); omit to assert against the unchanged workbook.',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['sheet', 'ref', 'value'],
+                  properties: {
+                    sheet: { oneOf: [{ type: 'string' }, { type: 'integer' }] },
+                    ref: { type: 'string' },
+                    value: { description: 'Temporary scalar value: string, number, boolean or null.' },
+                  },
+                },
+              },
+              assertions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['sheet', 'ref', 'expected'],
+                  properties: {
+                    sheet: { oneOf: [{ type: 'string' }, { type: 'integer' }] },
+                    ref: { type: 'string' },
+                    expected: { description: 'Expected scalar value or {"error":"#DIV/0!"}.' },
+                    tolerance: { type: 'number' },
+                    name: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
       },
     },
     output: { schema: {}, render: (_args, value) => renderJson(value) },
@@ -1688,14 +1997,17 @@ async function executeCalc(ctx, exec, args, config) {
       if (engine !== 'builtin' && engine !== 'office') {
         fail('INVALID_ARGUMENT', 'xlsx_calc engine must be "builtin" or "office"')
       }
-      if (args.persist === true && args.overrides !== undefined) {
-        fail('INVALID_ARGUMENT', 'xlsx_calc persist:true cannot be combined with overrides; what-if calculations never write to disk')
+      if (args.persist === true && (args.overrides !== undefined || args.assertions !== undefined || args.cases !== undefined)) {
+        fail('INVALID_ARGUMENT', 'xlsx_calc persist:true cannot be combined with overrides, assertions or cases; what-if and assertion runs never write to disk')
       }
       const loaded = await loadWorkbook(ctx, exec, args, config)
       if (args.expectVersion !== undefined && String(args.expectVersion) !== loaded.version) {
         fail('VERSION_CONFLICT', `"${loaded.filePath}" changed since it was read (expected ${args.expectVersion}, current ${loaded.version})`, 'Re-read the workbook and retry xlsx_calc.')
       }
       if (engine === 'office') {
+        if (args.assertions !== undefined || args.cases !== undefined) {
+          fail('INVALID_ARGUMENT', 'xlsx_calc assertions/cases currently require engine:"builtin"', 'Run the assertions with engine:"builtin", or call engine:"office" without assertions to inspect its recalculated values.')
+        }
         return calculateWithOffice(ctx, exec, args, config, loaded)
       }
       let targetWorkbook = loaded.workbook
@@ -1726,6 +2038,44 @@ async function executeCalc(ctx, exec, args, config) {
         ...(evaluated.unsupported.length > 0 ? {
           hint: `${evaluated.unsupported.length} formula(s) use functions or features beyond the built-in engine; call xlsx_calc with engine:"office" to recalculate them with the Host LibreOffice engine.`,
         } : {}),
+      }
+      if (args.assertions !== undefined || args.cases !== undefined) {
+        const groups = []
+        if (args.assertions !== undefined) {
+          const baseAssertions = runAssertionSet(targetWorkbook, args.assertions, 'base assertions')
+          result.assertions = baseAssertions
+          groups.push(baseAssertions)
+        }
+        if (args.cases !== undefined) {
+          if (!Array.isArray(args.cases) || args.cases.length === 0) {
+            fail('INVALID_ARGUMENT', 'xlsx_calc cases must be a non-empty array of scenario objects')
+          }
+          const caseResults = []
+          for (const [position, scenario] of args.cases.entries()) {
+            if (scenario === null || typeof scenario !== 'object' || Array.isArray(scenario)) {
+              fail('INVALID_ARGUMENT', `xlsx_calc case ${position + 1} must be an object with assertions`)
+            }
+            const name = typeof scenario.name === 'string' && scenario.name.trim() !== '' ? scenario.name.trim() : `case ${position + 1}`
+            if (scenario.overrides !== undefined && !Array.isArray(scenario.overrides)) {
+              fail('INVALID_ARGUMENT', `xlsx_calc case ${position + 1} overrides must be an array`)
+            }
+            const scenarioBook = scenarioWorkbook(loaded, scenario.overrides)
+            const ran = runAssertionSet(scenarioBook, scenario.assertions, name)
+            caseResults.push({
+              name,
+              overrides: scenario.overrides ?? [],
+              ...ran,
+            })
+            groups.push(ran)
+          }
+          result.cases = caseResults
+        }
+        const total = groups.reduce((sum, group) => sum + group.total, 0)
+        const passed = groups.reduce((sum, group) => sum + group.passed, 0)
+        result.assertionSummary = {
+          total, passed, failed: total - passed, ok: passed === total,
+        }
+        result.assertionStatus = passed === total ? 'passed' : 'failed'
       }
       if (args.persist === true) {
         const cache = persistCalculatedCaches(loaded.workbook, evaluated)
@@ -2092,6 +2442,7 @@ function analyzeTool(ctx, config, descriptions, titles) {
       required: ['path'],
       properties: {
         path: { type: 'string', description: 'Workbook path.' },
+        mode: { type: 'string', enum: ['audit', 'delivery'], description: 'audit (default) returns the existing structural audit; delivery runs a whole-workbook readiness gate (formula errors and consistency, data profile, layout, hard-coded values) and reports pass/warn/block/not-checked.' },
         sheet: { type: 'string', description: 'Optional worksheet name or zero-based index; default every worksheet.' },
         range: { type: 'string', description: 'Optional A1 range scoped to one worksheet (requires sheet).' },
         include: {
@@ -2106,12 +2457,79 @@ function analyzeTool(ctx, config, descriptions, titles) {
         ignoreConstantBelow: { type: 'number', description: 'hardcoded: ignore formula numeric literals whose absolute value is below this threshold (e.g. 0.01 hides 0.005).' },
         ignoreConstantCells: { type: 'array', items: { type: 'string' }, description: 'hardcoded: cell whitelist such as ["Calc!B5"] or ["B5"] (omit sheet to match every sheet) whose formula constants are ignored.' },
         maxReferences: { type: 'integer', description: 'Maximum cell/range references returned per formula (default 50, max 500).' },
+        maxFindings: { type: 'integer', description: 'delivery mode: maximum findings returned (default 200, max 2000).' },
+        visual: { type: 'boolean', description: 'delivery mode: render a sheet with the Host Office engine and attach the render status. When the renderer is unavailable the check is reported as not-checked, never as passed.' },
+        dpi: { type: 'integer', description: 'delivery mode with visual:true: render DPI (48-300, default 120).' },
       },
     },
     output: { schema: {}, render: (_args, value) => renderJson(value) },
     presentCall: args => fileCard('read', `${titles.analyze} ${path.basename(String(args?.path ?? 'workbook'))}`, args?.path),
     execute: run(config, async (args, exec) => {
       const loaded = await loadWorkbook(ctx, exec, args, config)
+      if (args.mode === 'delivery') {
+        const delivery = qualityWorkbook(loaded.workbook, {
+          maxCells: args.maxCells,
+          maxEntries: args.maxEntries,
+          maxFindings: args.maxFindings,
+        })
+        let visual
+        if (args.visual === true) {
+          try {
+            const cwd = await workingDirectory(ctx, exec)
+            visual = await visualCheck({
+              ctx,
+              exec,
+              cwd,
+              filePath: loaded.filePath,
+              bytes: loaded.buffer,
+              version: loaded.version,
+              extension: loaded.extension.slice(1),
+              sheet: args.sheet,
+              dpi: args.dpi ?? 120,
+              action: 'render',
+              layout: true,
+              signal: exec.signal,
+            })
+            const visualStatus = visual.layout?.issueTotal > 0 ? 'warn' : 'pass'
+            delivery.checks.visual = {
+              status: visualStatus,
+              rendered: true,
+              sheet: visual.view?.sheet,
+              image: visual.images?.current,
+              missingFonts: visual.missingFonts,
+              layoutIssueCount: visual.layout?.issueTotal ?? 0,
+            }
+            if (visualStatus === 'warn') {
+              delivery.summary.warn++
+              delivery.summary.totalFindings++
+            }
+          } catch (error) {
+            visual = { skipped: true, reason: error instanceof Error ? error.message : String(error) }
+            delivery.checks.visual = { status: 'not-checked', rendered: false, reason: visual.reason }
+            delivery.notChecked.push(`Office visual check was not completed: ${visual.reason}`)
+            delivery.summary.notChecked = delivery.notChecked.length
+          }
+        } else {
+          delivery.checks.visual = { status: 'not-checked', rendered: false, reason: 'visual:true was not requested' }
+          delivery.notChecked.push('Office visual check was not run; call xlsx_visual or xlsx_analyze mode:"delivery", visual:true')
+          delivery.summary.notChecked = delivery.notChecked.length
+        }
+        delivery.status = delivery.summary.block > 0 ? 'block' : (delivery.summary.warn > 0 || delivery.notChecked.length > 0 ? 'warn' : 'pass')
+        delivery.readyToDeliver = delivery.status === 'pass'
+        return {
+          ok: true,
+          file: fileInfoOf(loaded),
+          mode: 'delivery',
+          summary: {
+            ...delivery.analysis.summary,
+            blockFindings: delivery.summary.block,
+            warnFindings: delivery.summary.warn,
+            notChecked: delivery.summary.notChecked,
+          },
+          delivery,
+          ...(visual === undefined ? {} : { visual }),
+        }
+      }
       const analysis = analyzeWorkbook(loaded.workbook, {
         sheet: args.sheet,
         range: args.range,

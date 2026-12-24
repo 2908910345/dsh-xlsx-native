@@ -550,10 +550,56 @@ window.__ModuleLoader__.load({
       }, h('div', { style: { fontSize: 11, color: COLORS.muted, marginTop: 4 } }, payload.source ?? ''))
     }
 
+    function ProfileView(props) {
+      const { payload, raw, isError } = parsePayload(props)
+      const path = payload?.file?.path ?? argsOf(props).path
+      if (!payload || isError || payload.ok === false) return h(ErrorOrRaw, { payload, raw, path, props })
+      const sheets = Array.isArray(payload.sheets) ? payload.sheets : []
+      const issueCount = sheets.reduce((total, sheet) => total + (Array.isArray(sheet.issues) ? sheet.issues.length : 0), 0)
+      const candidateCount = sheets.reduce((total, sheet) => total + (Array.isArray(sheet.candidates) ? sheet.candidates.length : 0), 0)
+      return h(Card, {
+        title: 'Excel · profile',
+        pathLabel: path ? pathLabelOf(path) : null,
+        path,
+        openFile: props.openFile,
+        summary: h('span', { style: { display: 'inline-flex', gap: 4, flexWrap: 'wrap' } },
+          Chip({ children: `${sheets.length} sheet(s)` }),
+          Chip({ children: `${candidateCount} candidate(s)` }),
+          issueCount > 0 ? Chip({ children: `${issueCount} data issue(s)`, color: COLORS.warn }) : null,
+        ),
+      }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3, marginTop: 6 } },
+        sheets.slice(0, 6).map(sheet => h('div', { key: sheet.name, style: { display: 'flex', gap: 8, fontSize: 11, color: COLORS.muted, flexWrap: 'wrap' } },
+          h('span', { style: { color: COLORS.text, fontWeight: 600 } }, sheet.name),
+          h('span', null, sheet.primary ? `${sheet.primary.range} · header row ${sheet.primary.headerRow} · ${sheet.primary.confidence}` : 'no table candidate'),
+          Array.isArray(sheet.issues) && sheet.issues.length > 0 ? h('span', { style: { color: COLORS.warn } }, `${sheet.issues.length} issue(s)`) : null,
+        )),
+      ))
+    }
+
     function AnalyzeView(props) {
       const { payload, raw, isError } = parsePayload(props)
       const path = payload?.file?.path ?? argsOf(props).path
       if (!payload || isError || payload.ok === false) return h(ErrorOrRaw, { payload, raw, path, props })
+      if (payload.mode === 'delivery' && payload.delivery) {
+        const delivery = payload.delivery
+        const summary = delivery.summary ?? {}
+        const status = delivery.status ?? 'warn'
+        const color = status === 'pass' ? COLORS.ok : status === 'block' ? COLORS.bad : COLORS.warn
+        return h(Card, {
+          title: 'Excel · delivery check',
+          pathLabel: path ? pathLabelOf(path) : null,
+          path,
+          openFile: props.openFile,
+          summary: h('span', { style: { display: 'inline-flex', gap: 4, flexWrap: 'wrap' } },
+            Chip({ children: status, color }),
+            Chip({ children: `${summary.block ?? 0} blocking` }),
+            Chip({ children: `${summary.warn ?? 0} warning(s)` }),
+            (summary.notChecked ?? 0) > 0 ? Chip({ children: `${summary.notChecked} not checked`, color: COLORS.warn }) : null,
+          ),
+        }, Array.isArray(delivery.notChecked) && delivery.notChecked.length > 0
+          ? h('div', { style: { marginTop: 6, fontSize: 11, color: COLORS.warn } }, delivery.notChecked.join(' · '))
+          : null)
+      }
       const summary = payload.summary ?? {}
       return h(Card, {
         title: 'Excel · analyze',
@@ -623,6 +669,7 @@ window.__ModuleLoader__.load({
       xlsx_job: JobView,
       xlsx_export: ExportView,
       xlsx_analyze: AnalyzeView,
+      xlsx_profile: ProfileView,
     }
 
     return {

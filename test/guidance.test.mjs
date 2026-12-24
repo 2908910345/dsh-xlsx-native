@@ -112,7 +112,7 @@ const fakeCtx = {
   },
 }
 const dispose = apply(fakeCtx, {})
-assert.equal(toolDefinitions.length, 13)
+assert.equal(toolDefinitions.length, 14)
 assert.deepEqual(injected, [['skills'], ['systemPrompt']])
 assert.equal(injectedSkills.length, 1)
 assert.equal(injectedSkills[0].name, 'office-xlsx')

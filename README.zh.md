@@ -248,6 +248,15 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 
 `xlsx_batch` 一次最多编辑 100 个工作簿。每个文件都是完整事务（版本守卫、备份、原子写入、校验、审计）；`continueOnError: false` 会在第一个失败处停止，其余标记为 `skipped`。`xlsx_audit` 读取 JSONL 审计记录，可按路径、会话、工具和时间过滤，每条都带可恢复该版本的备份 id。
 
+## 设计、表格、质量与规则预设（v1.4）
+
+- **看懂数据**：`xlsx_profile` 自动识别候选表头/数据区（含原生表格），返回列类型、空值率、非重复值、公式占比、数值/日期范围和问题信号（数字/日期存成文本、重复/空白表头、混合类型、错误值）。`xlsx_inspect include:["theme"]` 可读取主题配色与字体。
+- **做出成品**：`style` 支持 `preset`（`title/subtitle/header/subheader/body/input/formula/total/note/warning/success/error/kpi/zebra`），`styleFrom` 复制已有单元格样式；`formatTable` 用 `preset: business|finance|minimal` 一次完成表头/正文/斑马行/总计行、基础列宽、冻结、筛选、自动行高列宽与可选打印设置；`xlsx_edit` 仍保留全部细粒度样式字段。
+- **原生表格**：`table` 操作支持 `action: create|update|resize|rename|delete`，带真实表头、自动筛选、表样式、带区行、总计行元数据及 `totalsFunctions`；公式解析/求值支持 `Table[Column]`、`[#Headers]/[#Data]/[#Totals]/[#All]`、`[@Column]` 等常用结构化引用。
+- **更可靠的公式**：`xlsx_analyze mode:"delivery"` 汇总公式错误值、解析/循环错误、相邻公式模式偏离、过期缓存、数据质量、版式与硬编码风险，并按 `pass/warn/block/not-checked` 输出建议；可选 `visual:true` 附加渲染检查。`xlsx_calc` 新增 `assertions` 与 `cases`，把 what-if 变成可重复的期望值测试。
+- **更省心的编辑**：`append` 默认向下延续公式并扩展相邻的数据验证/条件格式区域；`sort`/`dedupe` 在未显式传 `hasHeader` 时自动识别高置信表头，并保护末尾“合计/总计/Total”行。
+- **图表与业务规则**：`chart` 可更新/删除已有图表，支持系列配色、数据标签、图例位置、轴标题/范围/数字格式、网格线、堆叠、组合图与次坐标轴；`conditionalFormat` 提供 duplicate/unique/blanks/errors/top10/bottom10/aboveAverage/textContains/dateWithinDays 等预设、自定义阈值和 `action: remove|replace`；`dataValidation` 提供 `dropdown/numberRange/dateRange/required` 模板。
+
 ## 限制
 
 - **默认路由是提示词偏好，不是硬隔离**：skill 和 system prompt 会强烈引导模型走 `xlsx_*`，但模型仍可能在不常见的情况下选择其他路径；如果要求“绝不可能用 Python”，需要在专用 preset 中移除 shell 工具并限制 `load_workspace_dependencies`。

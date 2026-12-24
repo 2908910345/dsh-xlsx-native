@@ -10,6 +10,7 @@
 
 import { attr, child, children, cloneNode, el, localName, parseXml, removeAttr, removeChild, serializeXml, setAttr } from './xml.js'
 import { fail } from './errors.js'
+import { presetStyle } from './design.js'
 
 /** Built-in number formats defined by ECMA-376. */
 export const BUILTIN_NUMBER_FORMATS = new Map([
@@ -415,10 +416,12 @@ export class Styles {
    * @returns {{index: number, created: boolean, parts: object}}
    */
   resolve(input, baseXfIndex = 0, mode = 'merge') {
-    const cacheKey = `${mode}:${baseXfIndex}:${JSON.stringify(input)}`
+    // Normalize (and expand a `preset`, if present) before building the cache
+    // key so equivalent spellings share one entry and overrides win.
+    const style = normalizeStyleInput(input)
+    const cacheKey = `${mode}:${baseXfIndex}:${JSON.stringify(style)}`
     const cached = this.cache.get(cacheKey)
     if (cached !== undefined) return { index: cached.index, created: false, parts: cached.parts }
-    const style = normalizeStyleInput(input)
     const baseXf = mode === 'replace' ? this.cellXfs[0] : (this.cellXfs[baseXfIndex] ?? this.cellXfs[0])
     const parts = { font: false, fill: false, border: false, numFmt: false, xf: false }
 
@@ -489,10 +492,10 @@ export class Styles {
    * covers the common "green when pass, red when fail" rules.
    */
   resolveDxf(input) {
-    const cacheKey = `dxf:${JSON.stringify(input)}`
+    const style = normalizeStyleInput(input)
+    const cacheKey = `dxf:${JSON.stringify(style)}`
     const cached = this.cache.get(cacheKey)
     if (cached !== undefined) return cached.index
-    const style = normalizeStyleInput(input)
     const font = el('font')
     if (style.bold === true) font.children.push(el('b'))
     if (style.italic === true) font.children.push(el('i'))
@@ -861,6 +864,11 @@ export function normalizeStyleInput(input) {
     fail('INVALID_STYLE', 'style must be an object such as {"bold":true,"bgColor":"#FFF2CC"}')
   }
   const raw = { ...input }
+  let presetName
+  if (Object.hasOwn(raw, 'preset')) {
+    presetName = raw.preset
+    delete raw.preset
+  }
   if (raw.font !== undefined && raw.font !== null) {
     if (typeof raw.font === 'object' && !Array.isArray(raw.font)) {
       for (const key of Object.keys(raw.font)) {
@@ -925,9 +933,6 @@ export function normalizeStyleInput(input) {
   validateAlignmentValue('align', style.align, HORIZONTAL_ALIGNMENTS)
   validateAlignmentValue('valign', style.valign, VERTICAL_ALIGNMENTS)
   validateBorderValue(style.border)
-  if (style.borderColor !== undefined && (style.border === undefined || style.border === false || style.border === 'none' || style.border === 0)) {
-    fail('INVALID_STYLE', 'borderColor needs border, for example {"border":"thin","borderColor":"#BFBFBF"}')
-  }
   if (style.fill !== undefined && typeof style.fill !== 'string' && typeof style.fill !== 'boolean') {
     fail('INVALID_STYLE', 'fill must be "solid", "none", false or a color string; use bgColor for solid colors')
   }
@@ -948,5 +953,22 @@ export function normalizeStyleInput(input) {
     const indent = Number(style.indent)
     if (!Number.isInteger(indent) || indent < 0 || indent > 250) fail('INVALID_STYLE', 'indent must be an integer from 0 to 250')
   }
-  return style
+  let resolved = style
+  if (presetName !== undefined) {
+    // Expand the preset first, then let canonical override fields win. Doing
+    // this after alias normalization makes aliases such as `b: false` and
+    // `font: { size: 12 }` override the matching preset fields correctly.
+    resolved = { ...presetStyle(presetName), ...style }
+    if (style.border !== undefined && (style.border === false || style.border === 'none' || style.border === 0) && style.borderColor === undefined) {
+      delete resolved.borderColor
+    }
+    if (style.fill !== undefined && (style.fill === false || style.fill === 'none') && style.bgColor === undefined) {
+      delete resolved.bgColor
+    }
+  }
+  if (resolved.borderColor !== undefined
+    && (resolved.border === undefined || resolved.border === false || resolved.border === 'none' || resolved.border === 0)) {
+    fail('INVALID_STYLE', 'borderColor needs border, for example {"border":"thin","borderColor":"#BFBFBF"}')
+  }
+  return resolved
 }

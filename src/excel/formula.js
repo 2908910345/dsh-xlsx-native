@@ -72,7 +72,7 @@ function findSingleQuoteEnd(text, start) {
 
 function translateChunk(chunk, rowDelta, colDelta) {
   if (chunk.length === 0) return chunk
-  return chunk.replace(
+  const translatePlain = text => text.replace(
     /(?<![A-Za-z0-9_.])(\$?)([A-Z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_.(])/gu,
     (whole, colAbsolute, column, rowAbsolute, rowText) => {
       let row = Number(rowText)
@@ -83,6 +83,31 @@ function translateChunk(chunk, rowDelta, colDelta) {
       return `${colAbsolute}${columnLabel(columnIndex)}${rowAbsolute}${row}`
     },
   )
+  // Structured references may contain column names that look like cell
+  // addresses (for example [Q1]). They are not A1 references and must stay
+  // byte-for-byte intact while the surrounding formula is translated.
+  let output = ''
+  let cursor = 0
+  let plainStart = 0
+  while (cursor < chunk.length) {
+    if (chunk[cursor] !== '[') { cursor++; continue }
+    output += translatePlain(chunk.slice(plainStart, cursor))
+    let depth = 0
+    let end = cursor
+    while (end < chunk.length) {
+      if (chunk[end] === '[') depth++
+      else if (chunk[end] === ']') {
+        depth--
+        if (depth === 0) { end++; break }
+      }
+      end++
+    }
+    output += chunk.slice(cursor, end)
+    cursor = end
+    plainStart = end
+  }
+  output += translatePlain(chunk.slice(plainStart))
+  return output
 }
 
 function columnToIndex(label) {

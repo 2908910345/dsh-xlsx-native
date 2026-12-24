@@ -19,14 +19,18 @@
  *    a circular reference is reported instead of hanging.
  *
  * Deliberate limitations: no array/CSE formulas, no implicit intersection (a
- * multi-cell range used as a scalar is `#VALUE!`), no structured table
- * references, no locale-specific TEXT patterns, no volatile functions and no
- * external workbook references.
+ * multi-cell range used as a scalar is `#VALUE!`), no locale-specific TEXT
+ * patterns, no volatile functions and no external workbook references. Common
+ * Excel table structured references are supported; see structured-ref.js.
  */
 
 import { MAX_COLUMN, MAX_ROW, columnToIndex, formatCellRef, parseCellRef, parseRange } from './refs.js'
 import { scanSheetCells } from './sheet.js'
 import { cleanNumber, isIsoDateString, isoToSerial, serialToIso } from './values.js'
+import { listTables } from './tables.js'
+import {
+  StructuredReferenceError, resolveStructuredReference, scanStructuredReference,
+} from './structured-ref.js'
 
 const DEFAULT_MAX_CELLS = 200_000
 const DEFAULT_TOLERANCE = 1e-9
@@ -334,8 +338,40 @@ const NAME_START = /[\p{L}_\\]/u
 const NAME_PART = /[\p{L}\p{N}_.\\]/u
 
 /**
+ * Read a bracketed structured reference and wrap it as a token. Scanner errors
+ * become parse errors so a malformed reference is reported as unsupported
+ * instead of leaking an exception out of the evaluator.
+ */
+function readStructuredToken(source, start, table, sheet) {
+  let scanned
+  try {
+    scanned = scanStructuredReference(source, start)
+  } catch (error) {
+    if (error instanceof StructuredReferenceError) throw new ParseError(error.message)
+    throw error
+  }
+  return {
+    token: { type: 'structured', table, ...(sheet === undefined ? {} : { sheet }), ...scanned.specifier },
+    length: scanned.length,
+  }
+}
+
+/** Read `Table[Column]` after a sheet qualifier such as `Sales!` or `'Sales Data'!`. */
+function readQualifiedStructuredToken(source, start, sheet) {
+  const identifier = /^[\p{L}_\\][\p{L}\p{N}_.\\]*/u.exec(source.slice(start))
+  if (identifier === null) return null
+  const table = identifier[0]
+  let bracket = start + table.length
+  while (bracket < source.length && /\s/u.test(source[bracket])) bracket++
+  if (source[bracket] !== '[') return null
+  const { token, length: structuredLength } = readStructuredToken(source, bracket, table, sheet)
+  return { token, end: bracket + structuredLength }
+}
+
+/**
  * Tokenize a formula body. Produces literals, references with an optional sheet
- * prefix, defined names, function names and operators.
+ * prefix, structured table references, defined names, function names and
+ * operators.
  * @param {string} source
  */
 function tokenize(source) {
@@ -401,10 +437,18 @@ function tokenize(source) {
       index++
       skipSpaces()
       const reference = readReference(source, index)
-      if (reference === null) throw new ParseError('quoted sheet name is not followed by a reference')
-      index += reference.length
-      tokens.push({ type: 'ref', sheet: name, ...reference })
-      continue
+      if (reference !== null) {
+        index += reference.length
+        tokens.push({ type: 'ref', sheet: name, ...reference })
+        continue
+      }
+      const structured = readQualifiedStructuredToken(source, index, name)
+      if (structured !== null) {
+        index = structured.end
+        tokens.push(structured.token)
+        continue
+      }
+      throw new ParseError('quoted sheet name is not followed by a reference')
     }
 
     if (character === '#') {
@@ -414,6 +458,14 @@ function tokenize(source) {
       if (literal === null) throw new ParseError('unexpected character "#"')
       tokens.push({ type: 'error', value: errorValue(`#${literal[1].toUpperCase()}`) })
       index += literal[0].length
+      continue
+    }
+
+    if (character === '[') {
+      // A bare structured reference applies to the table containing the formula.
+      const { token, length: structuredLength } = readStructuredToken(source, index, null)
+      tokens.push(token)
+      index += structuredLength
       continue
     }
 
@@ -466,10 +518,18 @@ function tokenize(source) {
         index += prefixed[0].length
         skipSpaces()
         const reference = readReference(source, index)
-        if (reference === null) throw new ParseError('sheet name is not followed by a reference')
-        index += reference.length
-        tokens.push({ type: 'ref', sheet: prefixed[1], ...reference })
-        continue
+        if (reference !== null) {
+          index += reference.length
+          tokens.push({ type: 'ref', sheet: prefixed[1], ...reference })
+          continue
+        }
+        const structured = readQualifiedStructuredToken(source, index, prefixed[1])
+        if (structured !== null) {
+          index = structured.end
+          tokens.push(structured.token)
+          continue
+        }
+        throw new ParseError('sheet name is not followed by a reference')
       }
       const reference = readReference(source, index)
       if (reference !== null) {
@@ -481,6 +541,19 @@ function tokenize(source) {
       if (identifier === null) throw new ParseError(`unexpected character "${character}"`)
       const name = identifier[0]
       index += name.length
+      let structuredStart = index
+      while (structuredStart < length
+        && (source[structuredStart] === ' ' || source[structuredStart] === '\t' || source[structuredStart] === '\r' || source[structuredStart] === '\n')) {
+        structuredStart++
+      }
+      if (source[structuredStart] === '[') {
+        // Table names are workbook-global in Excel, so "SalesTable[Amount]" is
+        // enough even when the table lives on another sheet.
+        const { token, length: structuredLength } = readStructuredToken(source, structuredStart, name)
+        tokens.push(token)
+        index = structuredStart + structuredLength
+        continue
+      }
       if (source[index] === '(') {
         // Excel prefixes functions added after 2007 with "_xlfn."; the stored
         // formula text keeps the prefix even though the function is normal.
@@ -616,6 +689,18 @@ class TokenParser {
         wholeColumn: token.wholeColumn === true, wholeRow: token.wholeRow === true,
       }
     }
+    if (token.type === 'structured') {
+      const node = {
+        type: 'tableRef',
+        table: token.table,
+        scope: token.scope,
+        currentRow: token.currentRow === true,
+      }
+      if (token.sheet !== undefined) node.sheet = token.sheet
+      if (token.column !== undefined) node.column = token.column
+      if (token.columnEnd !== undefined) node.columnEnd = token.columnEnd
+      return node
+    }
     if (token.type === 'name') return { type: 'name', name: token.name }
     if (token.type === 'func') {
       this.expectOperator('(')
@@ -689,6 +774,8 @@ class Evaluator {
       this.definedNames = []
     }
     this.nameIndex = null
+    this.sheetTables = new Map()
+    this.tablesByName = null
 
     this.stores = new Map()
     this.values = new Map()
@@ -709,6 +796,55 @@ class Evaluator {
   findSheet(name) {
     if (name === undefined || name === null) return undefined
     return this.sheetIndex.get(String(name).toLowerCase())
+  }
+
+  /** Tables on one worksheet, loaded lazily and cached for this evaluation. */
+  tablesOnSheet(sheet) {
+    const cached = this.sheetTables.get(sheet.partName)
+    if (cached !== undefined) return cached
+    let tables = []
+    try {
+      tables = listTables(this.workbook, sheet)
+    } catch {
+      tables = []
+    }
+    this.sheetTables.set(sheet.partName, tables)
+    return tables
+  }
+
+  /** Workbook-wide table index keyed by case-insensitive display name. */
+  tableIndex() {
+    if (this.tablesByName !== null) return this.tablesByName
+    const index = new Map()
+    for (const sheet of this.workbook.listSheets()) {
+      if (sheet.kind !== 'worksheet') continue
+      for (const table of this.tablesOnSheet(sheet)) {
+        const name = String(table.displayName ?? '').trim().toLowerCase()
+        if (name !== '' && !index.has(name)) index.set(name, { sheet, table })
+      }
+    }
+    this.tablesByName = index
+    return index
+  }
+
+  findTableRecord(name) {
+    return this.tableIndex().get(String(name).trim().toLowerCase())
+  }
+
+  findTableOnSheet(sheet, name) {
+    const wanted = String(name).trim().toLowerCase()
+    return this.tablesOnSheet(sheet).find(table => String(table.displayName ?? '').trim().toLowerCase() === wanted)
+  }
+
+  findCurrentTableRecord(sheet, cell) {
+    if (cell === undefined || cell === null) return undefined
+    for (const table of this.tablesOnSheet(sheet)) {
+      const range = table.range
+      if (cell.row >= range.r1 && cell.row <= range.r2 && cell.col >= range.c1 && cell.col <= range.c2) {
+        return { sheet, table }
+      }
+    }
+    return undefined
   }
 
   store(sheet) {
@@ -808,6 +944,8 @@ class Evaluator {
         return node.value
       case 'ref':
         return this.evaluateReference(node, context)
+      case 'tableRef':
+        return this.evaluateTableReference(node, context)
       case 'name':
         return this.evaluateName(node, context)
       case 'unary': {
@@ -842,6 +980,38 @@ class Evaluator {
     return new RangeValue(sheet, node.r1, node.c1, node.r2, node.c2, {
       wholeColumn: node.wholeColumn, wholeRow: node.wholeRow,
     })
+  }
+
+  evaluateTableReference(node, context) {
+    let record
+    if (node.sheet !== undefined) {
+      // Sheet-qualified form: Sales!SalesTable[Amount]. The sheet must exist
+      // and must own the named table.
+      const sheet = this.findSheet(node.sheet)
+      if (sheet === undefined) return errorValue(ERR_REF)
+      if (node.table !== undefined && node.table !== null) {
+        const table = this.findTableOnSheet(sheet, node.table)
+        if (table !== undefined) record = { sheet, table }
+      }
+    } else {
+      record = node.table === undefined || node.table === null
+        ? this.findCurrentTableRecord(context.sheet, context.cell)
+        : this.findTableRecord(node.table)
+    }
+    // A deleted/renamed table behaves like an unknown defined name. A column
+    // that is missing from an existing table is a bad reference (#REF!).
+    if (record === undefined) return errorValue(ERR_NAME)
+
+    const resolved = resolveStructuredReference(record.table, {
+      column: node.column,
+      columnEnd: node.columnEnd,
+      scope: node.scope ?? 'data',
+      currentRow: node.currentRow === true,
+    }, context.cell === undefined || context.cell === null ? undefined : context.cell.row)
+    if (resolved.error !== undefined) return errorValue(resolved.error)
+
+    const range = resolved.range
+    return new RangeValue(record.sheet, range.r1, range.c1, range.r2, range.c2)
   }
 
   evaluateName(node, context) {
@@ -1262,7 +1432,7 @@ function matchesCriteria(value, matcher) {
 /* ------------------------------------------------------------------ */
 
 function isReferenceNode(node) {
-  return node !== undefined && (node.type === 'ref' || node.type === 'name')
+  return node !== undefined && (node.type === 'ref' || node.type === 'name' || node.type === 'tableRef')
 }
 
 /**

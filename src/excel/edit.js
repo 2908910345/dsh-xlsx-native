@@ -23,7 +23,7 @@ import {
 } from './sheet.js'
 import { attr as xmlAttr, child as xmlChild, children as xmlChildren, el as xmlElement, getText as xmlText, removeChild as xmlRemoveChild, setAttr as xmlSetAttr, text as xmlTextNode } from './xml.js'
 import { colorAttributes, isDateFormatCode } from './styles.js'
-import { parseCellRef, parseLineSelection, parseRange, formatRange, rangeCellCount, formatCellRef, columnToIndex } from './refs.js'
+import { parseCellRef, parseLineSelection, parseRange, formatRange, rangeCellCount, formatCellRef, columnToIndex, rangesOverlap } from './refs.js'
 import { isIsoDateString, isoToSerial } from './values.js'
 import { findTable, saveTable, setTableRange } from './tables.js'
 import { translateFormula } from './formula.js'
@@ -33,6 +33,10 @@ import { applyComments } from './comments.js'
 import { applyPageSetup } from './page.js'
 import { applyChart, applySparkline } from './charts.js'
 import { analyzeWorkbook } from './analyze.js'
+import { profileWorkbook } from './profile.js'
+import { buildFormatTableOperations } from './design.js'
+import { normalizeConditionalFormat, normalizeDataValidation } from './rules.js'
+import { applyTableOperation } from './table-ops.js'
 import { recommendedColumnWidths, recommendedRowHeights } from './layout.js'
 import os from 'node:os'
 
@@ -69,41 +73,13 @@ export function applyOperations(workbook, operations, options = {}) {
     }
     const name = operation.op
     try {
-      switch (name) {
-        case 'set': applySet(context, operation, index); break
-        case 'style': applyStyle(context, operation, index); break
-        case 'clear': applyClear(context, operation, index); break
-        case 'merge': applyMergeOperation(context, operation, index); break
-        case 'unmerge': applyUnmergeOperation(context, operation, index); break
-        case 'column': applyColumnOperation(context, operation, index); break
-        case 'row': applyRowOperation(context, operation, index); break
-        case 'insertRows': applyStructuralOperation(context, operation, index, 'row', 'insert'); break
-        case 'deleteRows': applyStructuralOperation(context, operation, index, 'row', 'delete'); break
-        case 'insertColumns': applyStructuralOperation(context, operation, index, 'col', 'insert'); break
-        case 'deleteColumns': applyStructuralOperation(context, operation, index, 'col', 'delete'); break
-        case 'append': applyAppendOperation(context, operation, index); break
-        case 'fillDown': applyFillOperation(context, operation, index, 'down'); break
-        case 'fillRight': applyFillOperation(context, operation, index, 'right'); break
-        case 'sort': applySortOperation(context, operation, index); break
-        case 'dedupe': applyDedupeOperation(context, operation, index); break
-        case 'replace': applyReplaceOperation(context, operation, index); break
-        case 'freeze': applyFreezeOperation(context, operation, index); break
-        case 'autofilter': applyAutoFilterOperation(context, operation, index); break
-        case 'layout': applyLayoutOperation(context, operation, index); break
-        case 'sheet': applySheetOperation(context, operation, index); break
-        case 'defineName': applyDefineNameOperation(context, operation, index); break
-        case 'dataValidation': applyDataValidationOperation(context, operation, index); break
-        case 'conditionalFormat': applyConditionalFormatOperation(context, operation, index); break
-        case 'protect': applyProtectOperation(context, operation, index); break
-        case 'hyperlink': applyHyperlinkOperation(context, operation, index); break
-        case 'comment': applyCommentOperation(context, operation, index); break
-        case 'pageSetup': applyPageSetupOperation(context, operation, index); break
-        case 'chart': applyChartOperation(context, operation, index); break
-        case 'sparkline': applySparklineOperation(context, operation, index); break
-        case 'autoFitColumns': applyAutoFitColumnsOperation(context, operation, index); break
-        case 'autoFitRows': applyAutoFitRowsOperation(context, operation, index); break
-        default:
-          fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, fillDown, fillRight, sort, dedupe, replace, freeze, autofilter, layout, sheet, defineName, dataValidation, conditionalFormat, protect, hyperlink, comment, pageSetup, chart, sparkline, autoFitColumns or autoFitRows`)
+      if (name === 'formatTable') {
+        const target = sheetFor(context, operation, index)
+        const plan = buildFormatTableOperations(context.workbook, target, operation)
+        for (const generated of plan.operations) executeSingleOperation(context, generated, index)
+        for (const warning of plan.summary.warnings ?? []) context.warnings.push(warning)
+      } else {
+        executeSingleOperation(context, operation, index)
       }
       context.executedOperations.push({
         index: index + 1,
@@ -177,6 +153,49 @@ export function applyOperations(workbook, operations, options = {}) {
     executedOperations: context.executedOperations,
     dateConversions: context.dateConversions,
     structuralImpact: context.structuralImpact,
+  }
+}
+
+/** Execute one edit operation against the shared transaction context. */
+function executeSingleOperation(context, operation, index) {
+  const name = operation.op
+  switch (name) {
+    case 'set': applySet(context, operation, index); break
+    case 'style': applyStyle(context, operation, index); break
+    case 'styleFrom': applyStyleFromOperation(context, operation, index); break
+    case 'clear': applyClear(context, operation, index); break
+    case 'merge': applyMergeOperation(context, operation, index); break
+    case 'unmerge': applyUnmergeOperation(context, operation, index); break
+    case 'column': applyColumnOperation(context, operation, index); break
+    case 'row': applyRowOperation(context, operation, index); break
+    case 'insertRows': applyStructuralOperation(context, operation, index, 'row', 'insert'); break
+    case 'deleteRows': applyStructuralOperation(context, operation, index, 'row', 'delete'); break
+    case 'insertColumns': applyStructuralOperation(context, operation, index, 'col', 'insert'); break
+    case 'deleteColumns': applyStructuralOperation(context, operation, index, 'col', 'delete'); break
+    case 'append': applyAppendOperation(context, operation, index); break
+    case 'fillDown': applyFillOperation(context, operation, index, 'down'); break
+    case 'fillRight': applyFillOperation(context, operation, index, 'right'); break
+    case 'sort': applySortOperation(context, operation, index); break
+    case 'dedupe': applyDedupeOperation(context, operation, index); break
+    case 'replace': applyReplaceOperation(context, operation, index); break
+    case 'freeze': applyFreezeOperation(context, operation, index); break
+    case 'autofilter': applyAutoFilterOperation(context, operation, index); break
+    case 'layout': applyLayoutOperation(context, operation, index); break
+    case 'sheet': applySheetOperation(context, operation, index); break
+    case 'defineName': applyDefineNameOperation(context, operation, index); break
+    case 'dataValidation': applyDataValidationOperation(context, operation, index); break
+    case 'conditionalFormat': applyConditionalFormatOperation(context, operation, index); break
+    case 'protect': applyProtectOperation(context, operation, index); break
+    case 'hyperlink': applyHyperlinkOperation(context, operation, index); break
+    case 'comment': applyCommentOperation(context, operation, index); break
+    case 'pageSetup': applyPageSetupOperation(context, operation, index); break
+    case 'table': applyTableOperationEdit(context, operation, index); break
+    case 'chart': applyChartOperation(context, operation, index); break
+    case 'sparkline': applySparklineOperation(context, operation, index); break
+    case 'autoFitColumns': applyAutoFitColumnsOperation(context, operation, index); break
+    case 'autoFitRows': applyAutoFitRowsOperation(context, operation, index); break
+    default:
+      fail('INVALID_OPERATION', `operation ${index + 1} has unknown op ${JSON.stringify(name)}; expected set, style, styleFrom, clear, merge, unmerge, column, row, insertRows, deleteRows, insertColumns, deleteColumns, append, fillDown, fillRight, sort, dedupe, replace, freeze, autofilter, layout, sheet, defineName, dataValidation, conditionalFormat, protect, hyperlink, comment, pageSetup, table, chart, sparkline, autoFitColumns, autoFitRows or formatTable`)
   }
 }
 
@@ -499,6 +518,44 @@ function coerceValue(context, value, xfIndex, options = {}) {
 /* ------------------------------------------------------------------ */
 /* style / clear                                                       */
 /* ------------------------------------------------------------------ */
+
+function applyStyleFromOperation(context, operation, index) {
+  if (typeof operation.from !== 'string' || operation.from.trim() === '') {
+    fail('INVALID_OPERATION', `operation ${index + 1}: styleFrom needs a source cell such as "A1" or "Sales!A1"`)
+  }
+  let source
+  try { source = parseRange(operation.from) }
+  catch (error) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: styleFrom source "${operation.from}" is not a single cell reference`)
+  }
+  if (source.r1 !== source.r2 || source.c1 !== source.c2) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: styleFrom source "${operation.from}" must be a single cell`)
+  }
+  const sheet = sheetFor(context, operation, index)
+  const range = sheetRange(operation, index)
+  const sourceSheet = source.sheet === undefined ? sheet : context.workbook.findSheet(source.sheet)
+  if (sourceSheet.kind !== 'worksheet') {
+    fail('SHEET_NOT_WORKSHEET', `styleFrom source sheet "${sourceSheet.name}" is a ${sourceSheet.kind}, not a cell worksheet`)
+  }
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const sourceRoot = sourceSheet.partName === sheet.partName
+    ? root
+    : loadSheetRoot(context.workbook, sourceSheet).root
+  const sourceCell = new SheetIndex(sourceRoot).cell(formatCellRef(source.r1, source.c1))
+  const sourceXf = sourceCell === undefined ? 0 : Number(xmlAttr(sourceCell, 's') ?? 0)
+  markDirty(context, sheet, root)
+  const indexer = new SheetIndex(root)
+  for (let row = range.r1; row <= range.r2; row++) {
+    for (let column = range.c1; column <= range.c2; column++) {
+      const reference = formatCellRef(row, column)
+      const before = readCellSnapshot(context.workbook, indexer.cell(reference))
+      if (before.style === sourceXf) continue
+      const target = indexer.ensureCell(row, column)
+      setCellStyle(target, sourceXf)
+      recordChange(context, sheet, reference, before, readCellSnapshot(context.workbook, target))
+    }
+  }
+}
 
 function applyStyle(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
@@ -955,7 +1012,11 @@ const DATA_VALIDATION_OPERATORS = new Set([
   'between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual',
 ])
 const DATA_VALIDATION_ERROR_STYLES = new Set(['stop', 'warning', 'information'])
-const CF_TYPES = new Set(['expression', 'cellIs', 'colorScale', 'dataBar', 'iconSet'])
+const CF_TYPES = new Set([
+  'expression', 'cellIs', 'colorScale', 'dataBar', 'iconSet',
+  'duplicateValues', 'uniqueValues', 'containsBlanks', 'notContainsBlanks',
+  'containsErrors', 'notContainsErrors', 'top10', 'aboveAverage', 'containsText',
+])
 const CF_CELL_OPERATORS = new Set([
   'between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual',
 ])
@@ -978,50 +1039,47 @@ function stripLeadingEquals(text) {
 function applyDataValidationOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const range = sheetRange(operation, index)
-  const sqref = formatRange(range.r1, range.c1, range.r2, range.c2)
-  const type = operation.type ?? 'list'
+  let spec
+  try { spec = normalizeDataValidation(operation, range) }
+  catch (error) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const sqref = formatRange(spec.range.r1, spec.range.c1, spec.range.r2, spec.range.c2)
+  const type = spec.type
   if (!DATA_VALIDATION_TYPES.has(type)) {
     fail('INVALID_OPERATION', `operation ${index + 1}: unsupported dataValidation type ${JSON.stringify(type)}; expected list, whole, decimal, date, time, textLength, custom or any`)
   }
-  let formula1 = operation.formula1
-  let formula2 = operation.formula2
-  if (type === 'list' && Array.isArray(operation.list)) {
-    if (operation.list.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation list must contain at least one option`)
-    formula1 = `"${operation.list.map(option => String(option).replaceAll('"', '""')).join(',')}"`
+  const formula1 = spec.formula1
+  const formula2 = spec.formula2
+  const effectiveOperator = spec.operator
+  if (effectiveOperator !== undefined && !DATA_VALIDATION_OPERATORS.has(effectiveOperator)) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: unsupported dataValidation operator ${JSON.stringify(effectiveOperator)}`)
   }
-  let effectiveOperator
-  if (['whole', 'decimal', 'date', 'time', 'textLength'].includes(type)) {
-    effectiveOperator = operation.operator ?? 'between'
-    if (!DATA_VALIDATION_OPERATORS.has(effectiveOperator)) {
-      fail('INVALID_OPERATION', `operation ${index + 1}: unsupported dataValidation operator ${JSON.stringify(effectiveOperator)}`)
-    }
-  } else if (operation.operator !== undefined) {
-    fail('INVALID_OPERATION', `operation ${index + 1}: operator only applies to whole, decimal, date, time and textLength validations`)
-  }
-  if (type !== 'any' && (typeof formula1 !== 'string' || formula1.trim() === '')) {
-    fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation type "${type}" needs formula1${type === 'list' ? ' or list (an array of options)' : ''}`)
-  }
-  if (effectiveOperator !== undefined && ['between', 'notBetween'].includes(effectiveOperator)
-    && (typeof formula2 !== 'string' || formula2.trim() === '')) {
-    fail('INVALID_OPERATION', `operation ${index + 1}: dataValidation operator "${effectiveOperator}" needs formula2`)
-  }
-  if (operation.errorStyle !== undefined && !DATA_VALIDATION_ERROR_STYLES.has(operation.errorStyle)) {
+  if (spec.errorStyle !== undefined && !DATA_VALIDATION_ERROR_STYLES.has(spec.errorStyle)) {
     fail('INVALID_OPERATION', `operation ${index + 1}: errorStyle must be stop, warning or information`)
   }
+  // `required` and other templates can provide bilingual suggested prompts.
+  // Fill them only when the caller did not supply explicit text.
+  const suggestedPrompt = spec.suggestedPrompt?.en
+  const suggestedError = spec.suggestedError?.en
+  const promptTitle = spec.promptTitle ?? suggestedPrompt?.title
+  const prompt = spec.prompt ?? suggestedPrompt?.prompt
+  const errorTitle = spec.errorTitle ?? suggestedError?.title
+  const error = spec.error ?? suggestedError?.error
   const attrs = { type, sqref }
   if (effectiveOperator !== undefined) attrs.operator = effectiveOperator
-  if (operation.allowBlank !== undefined) attrs.allowBlank = operation.allowBlank ? '1' : '0'
-  const hasPrompt = operation.prompt !== undefined || operation.promptTitle !== undefined
-  if (operation.showInputMessage !== undefined) attrs.showInputMessage = operation.showInputMessage ? '1' : '0'
+  if (spec.allowBlank !== undefined) attrs.allowBlank = spec.allowBlank ? '1' : '0'
+  const hasPrompt = prompt !== undefined || promptTitle !== undefined
+  if (spec.showInputMessage !== undefined) attrs.showInputMessage = spec.showInputMessage ? '1' : '0'
   else if (hasPrompt) attrs.showInputMessage = '1'
-  const hasError = operation.error !== undefined || operation.errorTitle !== undefined
-  if (operation.showErrorMessage !== undefined) attrs.showErrorMessage = operation.showErrorMessage ? '1' : '0'
+  const hasError = error !== undefined || errorTitle !== undefined
+  if (spec.showErrorMessage !== undefined) attrs.showErrorMessage = spec.showErrorMessage ? '1' : '0'
   else if (hasError) attrs.showErrorMessage = '1'
-  if (operation.promptTitle !== undefined) attrs.promptTitle = String(operation.promptTitle)
-  if (operation.prompt !== undefined) attrs.prompt = String(operation.prompt)
-  if (operation.errorTitle !== undefined) attrs.errorTitle = String(operation.errorTitle)
-  if (operation.error !== undefined) attrs.error = String(operation.error)
-  if (operation.errorStyle !== undefined) attrs.errorStyle = operation.errorStyle
+  if (promptTitle !== undefined) attrs.promptTitle = String(promptTitle)
+  if (prompt !== undefined) attrs.prompt = String(prompt)
+  if (errorTitle !== undefined) attrs.errorTitle = String(errorTitle)
+  if (error !== undefined) attrs.error = String(error)
+  if (spec.errorStyle !== undefined) attrs.errorStyle = spec.errorStyle
   const children = []
   if (typeof formula1 === 'string' && formula1 !== '') children.push(xmlElement('formula1', {}, [xmlTextNode(formula1)]))
   if (typeof formula2 === 'string' && formula2 !== '') children.push(xmlElement('formula2', {}, [xmlTextNode(formula2)]))
@@ -1055,75 +1113,99 @@ function nextConditionalPriority(root) {
   return highest + 1
 }
 
+function conditionalRangeTouches(sqref, range) {
+  const tokens = String(sqref ?? '').trim().split(/\s+/u).filter(Boolean)
+  for (const token of tokens) {
+    try {
+      if (rangesOverlap(parseRange(token), range)) return true
+    } catch { /* leave malformed existing ranges untouched */ }
+  }
+  return false
+}
+
+function conditionalThresholdXml(threshold) {
+  const attrs = { type: String(threshold.type) }
+  if (threshold.type !== 'min' && threshold.type !== 'max' && threshold.value !== undefined) {
+    attrs.val = String(threshold.value)
+  }
+  return xmlElement('cfvo', attrs)
+}
+
 function applyConditionalFormatOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const range = sheetRange(operation, index)
-  const sqref = formatRange(range.r1, range.c1, range.r2, range.c2)
-  const type = operation.type
-  if (!CF_TYPES.has(type)) {
-    fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat type must be expression, cellIs, colorScale, dataBar or iconSet`)
+  let spec
+  try { spec = normalizeConditionalFormat(operation, range) }
+  catch (error) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: ${error instanceof Error ? error.message : String(error)}`)
   }
   const { root } = loadSheetRoot(context.workbook, sheet)
   markDirty(context, sheet, root)
-  const priority = Number.isInteger(operation.priority) && operation.priority > 0
-    ? operation.priority
-    : nextConditionalPriority(root)
-  const ruleAttrs = { type, priority: String(priority) }
-  if (operation.stopIfTrue === true) ruleAttrs.stopIfTrue = '1'
+  if (spec.action === 'remove' || spec.action === 'replace') {
+    let removed = 0
+    for (const group of [...xmlChildren(root, 'conditionalFormatting')]) {
+      if (conditionalRangeTouches(xmlAttr(group, 'sqref'), spec.range)) {
+        xmlRemoveChild(root, group)
+        removed++
+      }
+    }
+    if (removed > 0) {
+      context.structural++
+      context.structuralParts.add(sheet.partName)
+    }
+  }
+  if (spec.action === 'remove') return
+
+  const sqref = formatRange(spec.range.r1, spec.range.c1, spec.range.r2, spec.range.c2)
+  const type = spec.type
+  if (!CF_TYPES.has(type)) {
+    fail('INVALID_OPERATION', `operation ${index + 1}: unsupported conditionalFormat type ${JSON.stringify(type)}`)
+  }
+  const ruleAttrs = {
+    type,
+    priority: String(spec.priority ?? nextConditionalPriority(root)),
+  }
+  if (spec.stopIfTrue === true) ruleAttrs.stopIfTrue = '1'
+  if (spec.style !== undefined) {
+    ruleAttrs.dxfId = String(context.styles.resolveDxf(requireStyleObject(spec.style)))
+  }
+  if (spec.operator !== undefined) ruleAttrs.operator = String(spec.operator)
+  if (spec.text !== undefined) ruleAttrs.text = String(spec.text)
+  if (type === 'top10') {
+    if (spec.rank !== undefined) ruleAttrs.rank = String(spec.rank)
+    if (spec.bottom === true) ruleAttrs.bottom = '1'
+    if (spec.percent === true) ruleAttrs.percent = '1'
+  }
+  if (type === 'aboveAverage' && spec.aboveAverage === false) ruleAttrs.aboveAverage = '0'
+
   const ruleChildren = []
-  if (type === 'expression' || type === 'cellIs') {
-    if (typeof operation.formula1 !== 'string' || operation.formula1.trim() === '') {
-      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat ${type} needs formula1`)
+  if (type === 'expression' || type === 'cellIs' || type === 'containsText') {
+    if (typeof spec.formula1 === 'string' && spec.formula1 !== '') {
+      ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(spec.formula1)]))
     }
-    if (operation.style === undefined) {
-      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat ${type} needs style, such as {"color":"#006100","bgColor":"#C6EFCE"}`, 'Pass a differential style with font color/bold or bgColor.')
-    }
-    const dxfId = context.styles.resolveDxf(requireStyleObject(operation.style))
-    ruleAttrs.dxfId = String(dxfId)
-    if (type === 'cellIs') {
-      const operator = operation.operator ?? 'equal'
-      if (!CF_CELL_OPERATORS.has(operator)) {
-        fail('INVALID_OPERATION', `operation ${index + 1}: unsupported conditionalFormat cellIs operator ${JSON.stringify(operator)}`)
-      }
-      ruleAttrs.operator = operator
-      if (['between', 'notBetween'].includes(operator)
-        && (typeof operation.formula2 !== 'string' || operation.formula2.trim() === '')) {
-        fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat operator "${operator}" needs formula2`)
-      }
-    }
-    ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(stripLeadingEquals(operation.formula1))]))
-    if (type === 'cellIs' && typeof operation.formula2 === 'string' && operation.formula2.trim() !== '') {
-      ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(stripLeadingEquals(operation.formula2))]))
+    if (type === 'cellIs' && typeof spec.formula2 === 'string' && spec.formula2 !== '') {
+      ruleChildren.push(xmlElement('formula', {}, [xmlTextNode(spec.formula2)]))
     }
   } else if (type === 'colorScale') {
-    const colors = operation.colors
-    if (!Array.isArray(colors) || (colors.length !== 2 && colors.length !== 3)) {
-      fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat colorScale needs colors with two or three color strings`)
-    }
-    const thresholds = colors.length === 2
-      ? [xmlElement('cfvo', { type: 'min' }), xmlElement('cfvo', { type: 'max' })]
-      : [xmlElement('cfvo', { type: 'min' }), xmlElement('cfvo', { type: 'percent', val: '50' }), xmlElement('cfvo', { type: 'max' })]
-    const palette = colors.map(color => xmlElement('color', colorAttributes(String(color))))
+    const thresholds = (spec.thresholds ?? []).map(conditionalThresholdXml)
+    const palette = (spec.colors ?? []).map(color => xmlElement('color', colorAttributes(String(color))))
     ruleChildren.push(xmlElement('colorScale', {}, [...thresholds, ...palette]))
   } else if (type === 'dataBar') {
-    const colors = Array.isArray(operation.colors) ? operation.colors : operation.color !== undefined ? [operation.color] : ['#638EC6']
-    if (colors.length !== 1) fail('INVALID_OPERATION', `operation ${index + 1}: conditionalFormat dataBar needs one color`)
-    ruleChildren.push(xmlElement('dataBar', operation.showValue === false ? { showValue: '0' } : {}, [
-      xmlElement('cfvo', { type: 'min' }),
-      xmlElement('cfvo', { type: 'max' }),
-      xmlElement('color', colorAttributes(String(colors[0]))),
+    const attrs = {}
+    if (spec.showValue === false) attrs.showValue = '0'
+    if (spec.minLength !== undefined) attrs.minLength = String(spec.minLength)
+    if (spec.maxLength !== undefined) attrs.maxLength = String(spec.maxLength)
+    const thresholds = (spec.thresholds ?? []).map(conditionalThresholdXml)
+    ruleChildren.push(xmlElement('dataBar', attrs, [
+      ...thresholds,
+      xmlElement('color', colorAttributes(String(spec.colors?.[0] ?? '#638EC6'))),
     ]))
   } else if (type === 'iconSet') {
-    const iconSet = operation.iconSet ?? '3TrafficLights1'
+    const iconSet = spec.iconSet ?? '3TrafficLights1'
     if (!ICON_SETS.has(iconSet)) {
       fail('INVALID_OPERATION', `operation ${index + 1}: unsupported iconSet ${JSON.stringify(iconSet)}`)
     }
-    const levels = Number(iconSet[0])
-    const thresholds = []
-    for (let level = 0; level < levels; level++) {
-      thresholds.push(xmlElement('cfvo', { type: 'percent', val: String(Math.round((level * 100) / levels)) }))
-    }
-    ruleChildren.push(xmlElement('iconSet', { iconSet }, thresholds))
+    ruleChildren.push(xmlElement('iconSet', { iconSet }, (spec.thresholds ?? []).map(conditionalThresholdXml)))
   }
   const rule = xmlElement('cfRule', ruleAttrs, ruleChildren)
   let group
@@ -1269,6 +1351,16 @@ function applyChartOperation(context, operation, index) {
   context.structuralParts.add(sheet.partName)
 }
 
+function applyTableOperationEdit(context, operation, index) {
+  const sheet = sheetFor(context, operation, index)
+  const { root } = loadSheetRoot(context.workbook, sheet)
+  const outcome = applyTableOperation(context.workbook, sheet, root, operation)
+  if (!outcome.changed) return
+  markDirty(context, sheet, root)
+  context.structural++
+  context.structuralParts.add(sheet.partName)
+}
+
 function applySparklineOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const { root } = loadSheetRoot(context.workbook, sheet)
@@ -1283,6 +1375,63 @@ function applySparklineOperation(context, operation, index) {
 /* append / sort / dedupe / replace                                    */
 /* ------------------------------------------------------------------ */
 
+const TOTAL_ROW_PATTERN = /^(?:total|grand\s+total|subtotal|sum|合计|总计|小计|汇总)$/iu
+
+function isTotalRow(workbook, indexer, row, c1, c2) {
+  for (let column = c1; column <= c2; column++) {
+    const cell = indexer.cell(formatCellRef(row, column))
+    if (cell === undefined) continue
+    const snapshot = readCellSnapshot(workbook, cell)
+    if (snapshot.value === null || snapshot.value === undefined || snapshot.value === '') continue
+    return typeof snapshot.value === 'string' && TOTAL_ROW_PATTERN.test(snapshot.value.trim())
+  }
+  return false
+}
+
+/**
+ * Find the last row that belongs to the data body, excluding trailing summary
+ * rows such as "Total", "Grand total" or "合计". Sorting/deduplication keeps
+ * those rows fixed instead of mixing them into the data.
+ */
+function dataEndExcludingTotals(context, indexer, range, firstRow) {
+  let end = range.r2
+  while (end >= firstRow && isTotalRow(context.workbook, indexer, end, range.c1, range.c2)) end--
+  return end
+}
+
+function inferHeaderForRange(context, sheet, range) {
+  try {
+    const width = range.c2 - range.c1 + 1
+    const height = range.r2 - range.r1 + 1
+    const profiled = profileWorkbook(context.workbook, {
+      sheet: sheet.name,
+      range: formatRange(range.r1, range.c1, range.r2, range.c2),
+      maxRows: Math.max(1, Math.min(height, 50_000)),
+      maxColumns: Math.max(1, Math.min(width, 500)),
+    })
+    const candidate = profiled.sheets[0]?.primary
+    return candidate !== undefined && candidate.headerRow === range.r1 && candidate.confidence === 'high'
+  } catch {
+    return false
+  }
+}
+
+function extendRangeList(referenceText, oldBottom, newBottom, appendedColumns) {
+  let changed = false
+  const parts = String(referenceText ?? '').trim().split(/\s+/u).filter(Boolean)
+  const output = parts.map(part => {
+    try {
+      const parsed = parseRange(part)
+      if (parsed.r2 === oldBottom && parsed.c1 <= appendedColumns.c2 && parsed.c2 >= appendedColumns.c1 && newBottom > oldBottom) {
+        changed = true
+        return formatRange(parsed.r1, parsed.c1, newBottom, parsed.c2)
+      }
+    } catch { /* preserve malformed or external references untouched */ }
+    return part
+  })
+  return changed ? { text: output.join(' '), changed } : { changed }
+}
+
 function applyAppendOperation(context, operation, index) {
   const sheet = sheetFor(context, operation, index)
   const { root } = loadSheetRoot(context.workbook, sheet)
@@ -1293,7 +1442,7 @@ function applyAppendOperation(context, operation, index) {
   if (rows.length === 0) fail('INVALID_OPERATION', `operation ${index + 1}: append needs at least one row in values`)
   const formulas = operation.formulas === undefined ? undefined : matrix2D(operation.formulas, `operation ${index + 1}: formulas`)
   const styles = operation.styles === undefined ? undefined : matrix2D(operation.styles, `operation ${index + 1}: styles`)
-  const width = Math.max(
+  let width = Math.max(
     0,
     ...rows.map(row => row.length),
     ...(formulas ?? []).map(row => row.length),
@@ -1304,9 +1453,28 @@ function applyAppendOperation(context, operation, index) {
   if (table !== undefined && width > table.columns.length) {
     fail('APPEND_WIDTH', `operation ${index + 1}: the table "${table.displayName}" has ${table.columns.length} column(s) but the row has ${width}`, 'Add the columns with insertColumns, or append without the table option.')
   }
+  if (table !== undefined) width = Math.max(width, table.columns.length)
   let lastRow = 0
   for (const [rowNumber, rowNode] of indexer.rows) {
     if (rowNumber > lastRow && rowHasContent(rowNode)) lastRow = rowNumber
+  }
+  // Widen the implied appended row to the previous data row so calculated
+  // columns to the right are filled even when the caller supplies only input
+  // columns. For a real table the width stays capped at the table columns.
+  if (lastRow > 0) {
+    const previousRow = indexer.rows.get(lastRow)
+    let previousWidth = 0
+    if (previousRow !== undefined) {
+      for (const cell of xmlChildren(previousRow, 'c')) {
+        const reference = xmlAttr(cell, 'r')
+        const match = reference === undefined ? null : /^([A-Za-z]{1,3})(\d+)$/u.exec(reference)
+        if (match === null) continue
+        const column = columnToIndex(match[1])
+        if (column >= startColumn) previousWidth = Math.max(previousWidth, column - startColumn + 1)
+      }
+    }
+    const allowedWidth = table === undefined ? previousWidth : Math.min(previousWidth, table.columns.length)
+    if (allowedWidth > width) width = allowedWidth
   }
   const startRow = Math.max(lastRow + 1, table === undefined ? 1 : table.range.r2 + 1)
   if (startRow + rows.length - 1 > 1_048_576) fail('RANGE_LIMIT', 'the appended rows would exceed the worksheet limit')
@@ -1315,15 +1483,35 @@ function applyAppendOperation(context, operation, index) {
     const cell = lastRow === 0 ? undefined : indexer.cell(formatCellRef(lastRow, startColumn + offset))
     inherited.push(cell === undefined ? 0 : Number(xmlAttr(cell, 's') ?? 0))
   }
+  // Fill formulas downward for appended rows when the caller did not supply a
+  // value or formula for that column. This mirrors dragging the last data row
+  // down and avoids leaving calculated columns blank after an append.
+  const autoFormulas = operation.autoFormulas !== false
+  const templateFormulas = new Array(width).fill(undefined)
+  if (autoFormulas && startRow > 1 && !isTotalRow(context.workbook, indexer, startRow - 1, startColumn, startColumn + width - 1)) {
+    for (let column = 0; column < width; column++) {
+      const sourceCell = indexer.cell(formatCellRef(startRow - 1, startColumn + column))
+      if (sourceCell === undefined) continue
+      const source = readCellSnapshot(context.workbook, sourceCell)
+      if (typeof source.formula === 'string' && source.formula !== '') templateFormulas[column] = source.formula
+    }
+  }
+  let autoFormulaCount = 0
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     for (let column = 0; column < width; column++) {
       const value = rows[rowIndex]?.[column]
-      const formula = formulas?.[rowIndex]?.[column]
+      let formula = formulas?.[rowIndex]?.[column]
       const cellStyle = styles?.[rowIndex]?.[column]
       const hasValue = value !== undefined && value !== null
+      const explicitFormula = formula !== undefined && formula !== null && formula !== ''
+      if (hasValue && explicitFormula) fail('INVALID_OPERATION', `operation ${index + 1}: appended row ${rowIndex + 1} has both value and formula in one column`)
+      let autoFormula = false
+      if (!hasValue && !explicitFormula && templateFormulas[column] !== undefined) {
+        formula = translateFormula(templateFormulas[column], { row: startRow - 1, col: startColumn + column }, { row: startRow + rowIndex, col: startColumn + column })
+        autoFormula = true
+      }
       const hasFormula = formula !== undefined && formula !== null && formula !== ''
       if (!hasValue && !hasFormula && cellStyle === undefined) continue
-      if (hasValue && hasFormula) fail('INVALID_OPERATION', `operation ${index + 1}: appended row ${rowIndex + 1} has both value and formula in one column`)
       const reference = formatCellRef(startRow + rowIndex, startColumn + column)
       writeCell(context, sheet, root, indexer, reference, {
         ...(hasValue ? { value } : {}),
@@ -1331,6 +1519,7 @@ function applyAppendOperation(context, operation, index) {
         ...(cellStyle === undefined ? {} : { style: requireStyleObject(cellStyle) }),
         ...(cellStyle === undefined ? { exactStyle: inherited[column] ?? 0 } : {}),
       })
+      if (autoFormula) autoFormulaCount++
     }
   }
   const bottom = startRow + rows.length - 1
@@ -1352,6 +1541,32 @@ function applyAppendOperation(context, operation, index) {
       xmlSetAttr(filter, 'ref', formatRange(parsed.r1, parsed.c1, bottom, parsed.c2))
       context.structural++
       context.structuralParts.add(sheet.partName)
+    }
+  }
+  if (autoFormulaCount > 0) context.warnings.push(`copied ${autoFormulaCount} formula(s) down into appended rows`)
+
+  // Keep existing validation and conditional-format rules covering the new
+  // rows when they were anchored to the previous last row. The duplicated
+  // relative formulas remain correct because sqref grows from its top-left.
+  if (lastRow > 0) {
+    const appendedColumns = { c1: startColumn, c2: startColumn + width - 1 }
+    for (const validation of xmlChildren(root, 'dataValidations').flatMap(section => xmlChildren(section, 'dataValidation'))) {
+      const current = xmlAttr(validation, 'sqref')
+      const extended = extendRangeList(current, lastRow, bottom, appendedColumns)
+      if (extended.changed) {
+        xmlSetAttr(validation, 'sqref', extended.text)
+        context.structural++
+        context.structuralParts.add(sheet.partName)
+      }
+    }
+    for (const group of xmlChildren(root, 'conditionalFormatting')) {
+      const current = xmlAttr(group, 'sqref')
+      const extended = extendRangeList(current, lastRow, bottom, appendedColumns)
+      if (extended.changed) {
+        xmlSetAttr(group, 'sqref', extended.text)
+        context.structural++
+        context.structuralParts.add(sheet.partName)
+      }
     }
   }
   context.warnings.push(`appended ${rows.length} row(s) at row ${startRow}`)
@@ -1431,13 +1646,19 @@ function applySortOperation(context, operation, index) {
     fail('MERGED_RANGE', `operation ${index + 1}: the sort range ${formatRange(range.r1, range.c1, range.r2, range.c2)} contains merged cells`, 'Unmerge the range first; Excel refuses to sort merged cells for the same reason.')
   }
   markDirty(context, sheet, root)
-  const headerRows = operation.hasHeader === true ? 1 : 0
+  const autoHeader = operation.hasHeader === undefined
+  const hasHeader = autoHeader ? inferHeaderForRange(context, sheet, range) : operation.hasHeader === true
+  if (autoHeader && hasHeader) context.warnings.push(`auto-detected and preserved the header row ${range.r1}; pass hasHeader:true explicitly to make this intent clear`)
+  const headerRows = hasHeader ? 1 : 0
   const firstRow = range.r1 + headerRows
   if (firstRow > range.r2) return
   const keys = parseKeyColumns(operation.keys, range, index)
   const indexer = new SheetIndex(root)
+  const dataEnd = dataEndExcludingTotals(context, indexer, range, firstRow)
+  if (dataEnd < firstRow) return
+  if (dataEnd < range.r2) context.warnings.push(`preserved ${range.r2 - dataEnd} trailing total row(s) at the bottom of the sort range`)
   const rows = []
-  for (let rowNumber = firstRow; rowNumber <= range.r2; rowNumber++) {
+  for (let rowNumber = firstRow; rowNumber <= dataEnd; rowNumber++) {
     const cells = new Map()
     const rowNode = indexer.rows.get(rowNumber)
     if (rowNode !== undefined) {
@@ -1552,7 +1773,10 @@ function applyDedupeOperation(context, operation, index) {
   if (rangeCellCount(range) > 200_000) fail('INVALID_OPERATION', `operation ${index + 1}: at most 200000 cells can be checked at once`)
   const { root } = loadSheetRoot(context.workbook, sheet)
   markDirty(context, sheet, root)
-  const headerRows = operation.hasHeader === true ? 1 : 0
+  const autoHeader = operation.hasHeader === undefined
+  const hasHeader = autoHeader ? inferHeaderForRange(context, sheet, range) : operation.hasHeader === true
+  if (autoHeader && hasHeader) context.warnings.push(`auto-detected and preserved the header row ${range.r1}; pass hasHeader:true explicitly to make this intent clear`)
+  const headerRows = hasHeader ? 1 : 0
   const firstRow = range.r1 + headerRows
   const keys = operation.keys === undefined
     ? Array.from({ length: range.c2 - range.c1 + 1 }, (_, offset) => ({ column: range.c1 + offset, order: 'asc' }))
@@ -1560,9 +1784,12 @@ function applyDedupeOperation(context, operation, index) {
   const keep = operation.keep ?? 'first'
   if (keep !== 'first' && keep !== 'last') fail('INVALID_OPERATION', `operation ${index + 1}: keep must be "first" or "last"`)
   const indexer = new SheetIndex(root)
+  const dataEnd = dataEndExcludingTotals(context, indexer, range, firstRow)
+  if (dataEnd < firstRow) return
+  if (dataEnd < range.r2) context.warnings.push(`preserved ${range.r2 - dataEnd} trailing total row(s) while deduplicating`)
   const seen = new Map()
   const duplicates = []
-  for (let rowNumber = firstRow; rowNumber <= range.r2; rowNumber++) {
+  for (let rowNumber = firstRow; rowNumber <= dataEnd; rowNumber++) {
     const signature = keys.map(key => {
       const cell = indexer.cell(formatCellRef(rowNumber, key.column))
       const snapshot = readCellSnapshot(context.workbook, cell)
