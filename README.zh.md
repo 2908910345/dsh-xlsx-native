@@ -1,6 +1,6 @@
 # dsh-xlsx-native
 
-给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：十三个工具完成"看懂、读取、编辑、批量、后台任务、审计、视觉校验、PDF 导出、静态分析、回滚"。
+给 **DeepSeek Harness** 用的原生 Excel 读写工具。模型不用再每次临时写 Python 脚本：十四个工具完成"数据画像、看懂、读取、编辑、批量、后台任务、审计、视觉校验、PDF 导出、静态分析、回滚"。
 
 [English](README.md)
 
@@ -57,7 +57,7 @@
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十三个工具，在 Host 提供相关服务时覆盖内置 `office-xlsx` skill 并写入一条 Excel 默认路由提示词，同时注册 `/xlsx-rollback` 命令和每个工具对应的 Client 卡片视图。
+无需构建。bundle 会插入一个 Host 插件行（`xlsx-native`），注册十四个工具，在 Host 提供相关服务时覆盖内置 `office-xlsx` skill 并写入一条 Excel 默认路由提示词，同时注册 `/xlsx-rollback` 命令和每个工具对应的 Client 卡片视图。
 
 ### 从 GitHub
 
@@ -283,7 +283,7 @@ plugin_manager install_bundle target: "github:https://github.com/2908910345/dsh-
 ```
 index.js                 插件入口 apply(ctx)、volatile Config
 client.js                Client 卡片：表格预览、diff 高亮、备份时间线、一键回滚
-src/tools.js             十三个工具定义、沙箱检查、审计、旧格式桥接
+src/tools.js             十四个工具定义、沙箱检查、审计、旧格式桥接
 src/guidance.js          覆盖 office-xlsx skill 与 Excel 默认路由提示词
 src/excel/zip.js         零依赖 ZIP 读写（zlib + CRC32）
 src/excel/xml.js         保留未知元素的轻量 XML DOM

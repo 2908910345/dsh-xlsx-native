@@ -1,6 +1,6 @@
 # dsh-xlsx-native
 
-Native Excel read/edit tools for **DeepSeek Harness**. Stop writing a Python script every time the model needs to look at a spreadsheet: inspect, read and edit `.xlsx` / `.xlsm` workbooks with thirteen tools, without rebuilding the file.
+Native Excel read/edit tools for **DeepSeek Harness**. Stop writing a Python script every time the model needs to look at a spreadsheet: profile, inspect, read and edit `.xlsx` / `.xlsm` workbooks with fourteen tools, without rebuilding the file.
 
 [中文说明](README.zh.md)
 
@@ -57,7 +57,7 @@ Supported formats: `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and `.xls`/`.ods` through
 plugin_manager install_bundle target: "D:\\代码\\dsh插件大全\\dsh-excel"
 ```
 
-No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers thirteen tools, shadows the bundled `office-xlsx` skill and contributes an Excel default-routing prompt section when those Host services are available, and adds the `/xlsx-rollback` command plus a Client tool-card view for every workbook tool.
+No build step is needed. The bundle inserts one Host plugin row (`xlsx-native`), registers fourteen tools, shadows the bundled `office-xlsx` skill and contributes an Excel default-routing prompt section when those Host services are available, and adds the `/xlsx-rollback` command plus a Client tool-card view for every workbook tool.
 
 ### From GitHub
 
@@ -285,7 +285,7 @@ Every visual result also carries `layout` diagnostics for the sheet (numeric `##
 ```
 index.js                 plugin entry: apply(ctx), volatile Config schema
 client.js                Client tool cards: preview, diff highlight, backup timeline, restore
-src/tools.js             thirteen tool definitions, sandbox checks, audit, legacy bridge
+src/tools.js             fourteen tool definitions, sandbox checks, audit, legacy bridge
 src/guidance.js          office-xlsx skill shadow and Excel default-routing prompt
 src/excel/zip.js         zero-dependency ZIP read/write (zlib + CRC32)
 src/excel/xml.js         small XML DOM that preserves unknown elements
