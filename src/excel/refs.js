@@ -218,28 +218,63 @@ export function quoteSheetName(name) {
 }
 
 /**
- * Rewrite every worksheet reference `Old!` / `'Old Name'!` inside a formula or
- * range expression so it points at the renamed sheet. Text inside double-quoted
- * string literals is left alone, and a prefix of a longer sheet name is not
- * matched. References are case-insensitive, like Excel.
+ * Read a quoted or unquoted worksheet token at the start of `source`.
+ * Quoted names use Excel's doubled-apostrophe escaping.
+ */
+function readSheetToken(source) {
+  const quoted = /^'(?:[^']|'')+'/u.exec(source)
+  if (quoted !== null) {
+    return {
+      raw: quoted[0],
+      name: quoted[0].slice(1, -1).replaceAll("''", "'"),
+    }
+  }
+  const plain = /^[\p{L}\p{N}_][\p{L}\p{N}_.]*/u.exec(source)
+  if (plain !== null) return { raw: plain[0], name: plain[0] }
+  return null
+}
+
+/** Format a 3-D sheet span. Excel quotes the whole `First:Last` span once. */
+function formatSheetSpan(first, second) {
+  const a = String(first)
+  const b = String(second)
+  const quotedA = quoteSheetName(a)
+  const quotedB = quoteSheetName(b)
+  if (quotedA.startsWith("'") || quotedB.startsWith("'")) {
+    return `'${a.replaceAll("'", "''")}:${b.replaceAll("'", "''")}'`
+  }
+  return `${quotedA}:${quotedB}`
+}
+
+function sheetReferenceBoundary(text, index) {
+  if (index === 0) return true
+  const previous = text[index - 1]
+  // `[Book.xlsx]Sales!A1` belongs to the external workbook, not this one.
+  return previous !== ']' && !/[A-Za-z0-9_.'\\\p{L}\p{N}]/u.test(previous)
+}
+
+/**
+ * Rewrite single-sheet and 3-D (`First:Last!A1`) worksheet references in one
+ * simultaneous pass. A map is used instead of sequential replacements so a
+ * swap or multi-sheet rename can never rewrite the result of an earlier step
+ * a second time. Text inside double-quoted string literals is left alone.
  * @param {string} text
- * @param {string} oldName
- * @param {string} newName
+ * @param {{oldName: string, newName: string}[]} mappings
  * @returns {string}
  */
-export function rewriteSheetReferences(text, oldName, newName) {
+export function rewriteSheetMappings(text, mappings) {
   if (typeof text !== 'string' || text.length === 0) return text
-  const from = String(oldName)
-  const to = String(newName)
-  if (from === '' || from === to) return text
-  // A case-only rename keeps every reference valid; rewriting would be a
-  // no-op for Excel but could mangle already-quoted names.
-  if (from.toLowerCase() === to.toLowerCase()) return text
-  const lowerText = text.toLowerCase()
-  const lowerFrom = from.toLowerCase()
-  const quotedFrom = `'${from.replaceAll("'", "''")}'`
-  const lowerQuotedFrom = quotedFrom.toLowerCase()
-  const replacement = quoteSheetName(to)
+  const map = new Map()
+  for (const mapping of mappings ?? []) {
+    const from = String(mapping?.oldName ?? '')
+    const to = String(mapping?.newName ?? '')
+    if (from === '' || from === to) continue
+    // A case-only rename keeps every reference valid; rewriting would be a
+    // no-op for Excel but could mangle already-quoted names.
+    if (from.toLowerCase() === to.toLowerCase()) continue
+    map.set(from.toLowerCase(), to)
+  }
+  if (map.size === 0) return text
   let output = ''
   let index = 0
   let inString = false
@@ -252,32 +287,67 @@ export function rewriteSheetReferences(text, oldName, newName) {
       index++
       continue
     }
-    if (inString) {
-      output += char
-      index++
-      continue
-    }
-    if (lowerText.startsWith(lowerQuotedFrom, index) && text[index + quotedFrom.length] === '!') {
-      output += `${replacement}!`
-      index += quotedFrom.length + 1
-      changed = true
-      continue
-    }
-    if (lowerText.startsWith(lowerFrom, index) && text[index + from.length] === '!') {
-      const previous = index === 0 ? '' : text[index - 1]
-      // `[Book.xlsx]Sales!A1` is an external workbook reference: the sheet name
-      // belongs to that workbook, not to this one.
-      const boundary = index === 0
-        || (previous !== ']' && !/[A-Za-z0-9_.'\\\p{L}\p{N}]/u.test(previous))
-      if (boundary) {
-        output += `${replacement}!`
-        index += from.length + 1
-        changed = true
-        continue
+    if (!inString && sheetReferenceBoundary(text, index)) {
+      const rest = text.slice(index)
+      const first = readSheetToken(rest)
+      if (first !== null) {
+        const afterFirst = first.raw.length
+        if (rest[afterFirst] === '!') {
+          const isExternal = first.name.includes(']')
+          const quotedSpan = first.raw.startsWith("'") && !isExternal ? first.name.indexOf(':') : -1
+          if (quotedSpan > 0) {
+            const startName = first.name.slice(0, quotedSpan)
+            const endName = first.name.slice(quotedSpan + 1)
+            const mappedStart = map.get(startName.toLowerCase())
+            const mappedEnd = map.get(endName.toLowerCase())
+            if (mappedStart !== undefined || mappedEnd !== undefined) {
+              output += `${formatSheetSpan(mappedStart ?? startName, mappedEnd ?? endName)}!`
+              index += afterFirst + 1
+              changed = true
+              continue
+            }
+          }
+          const mapped = isExternal ? undefined : map.get(first.name.toLowerCase())
+          if (mapped !== undefined) {
+            output += `${quoteSheetName(mapped)}!`
+            index += afterFirst + 1
+            changed = true
+            continue
+          }
+        } else if (rest[afterFirst] === ':') {
+          const second = readSheetToken(rest.slice(afterFirst + 1))
+          if (second !== null) {
+            const bang = afterFirst + 1 + second.raw.length
+            if (rest[bang] === '!') {
+              const mappedFirst = map.get(first.name.toLowerCase())
+              const mappedSecond = map.get(second.name.toLowerCase())
+              if (mappedFirst !== undefined || mappedSecond !== undefined) {
+                output += `${formatSheetSpan(mappedFirst ?? first.name, mappedSecond ?? second.name)}!`
+                index += bang + 1
+                changed = true
+                continue
+              }
+            }
+          }
+        }
       }
     }
     output += char
     index++
   }
   return changed ? output : text
+}
+
+/**
+ * Rewrite every worksheet reference `Old!` / `'Old Name'!` inside a formula or
+ * range expression so it points at the renamed sheet. Text inside double-quoted
+ * string literals is left alone, and a prefix of a longer sheet name is not
+ * matched. References are case-insensitive, like Excel.
+ * @param {string} text
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {string}
+ */
+export function rewriteSheetReferences(text, oldName, newName) {
+  return rewriteSheetMappings(text, [{ oldName, newName }])
 }

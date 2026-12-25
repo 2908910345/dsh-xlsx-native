@@ -96,7 +96,7 @@ fs.mkdirSync(workdir, { recursive: true })
   const second = await edit.execute({
     path: dataPath,
     operations: [
-      { op: 'chart', action: 'update', chart: 1, legend: 'bottom', grouping: 'stacked', dataLabels: { showValue: true }, series: [{ color: '#ED7D31' }] },
+      { op: 'chart', sheet: 'Data', action: 'update', chart: 1, legend: 'bottom', grouping: 'stacked', dataLabels: { showValue: true }, series: [{ color: '#ED7D31' }] },
     ],
   }, exec)
   assert.equal(second.ok, true, JSON.stringify(second.error ?? second))

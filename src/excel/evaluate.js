@@ -34,7 +34,7 @@ import {
 
 const DEFAULT_MAX_CELLS = 200_000
 const DEFAULT_TOLERANCE = 1e-9
-const MAX_DEPTH = 256
+const MAX_DEPTH = 512
 const MAX_RANGE_CELLS = 1_000_000
 const MS_PER_DAY = 86_400_000
 
@@ -253,6 +253,15 @@ class RangeValue {
 
   static ofScalar(sheet, value) {
     return new RangeValue(sheet, 1, 1, 1, 1, { hasFixed: true, fixed: value })
+  }
+}
+
+/** A computed rectangular array produced by element-wise operators over ranges. */
+class ArrayValue {
+  constructor(rows, columns, values) {
+    this.rows = rows
+    this.columns = columns
+    this.values = values
   }
 }
 
@@ -901,10 +910,15 @@ class Evaluator {
     } catch (error) {
       if (error instanceof ParseError) {
         this.parseFailureKeys.add(key)
+        value = errorValue(ERR_VALUE)
+      } else if (error instanceof RangeError && /call stack/iu.test(error.message)) {
+        const reason = `evaluation depth exceeded (call stack reached before the ${MAX_DEPTH}-cell dependency guard)`
+        this.depthReasons.set(key, reason)
+        value = uncomputedValue(reason)
       } else {
         this.evaluationErrors.set(key, String(error?.message ?? error))
+        value = errorValue(ERR_VALUE)
       }
-      value = errorValue(ERR_VALUE)
     } finally {
       this.stack.pop()
       this.inProgress.delete(key)
@@ -949,18 +963,10 @@ class Evaluator {
       case 'name':
         return this.evaluateName(node, context)
       case 'unary': {
-        const value = this.scalarArgument(node.operand, context)
-        if (isErrorValue(value)) return value
-        const number = coerceNumber(value)
-        if (isErrorValue(number)) return number
-        return node.op === '-' ? -number : number
+        return this.evaluateUnary(node, context)
       }
       case 'percent': {
-        const value = this.scalarArgument(node.operand, context)
-        if (isErrorValue(value)) return value
-        const number = coerceNumber(value)
-        if (isErrorValue(number)) return number
-        return number / 100
+        return this.evaluatePercent(node, context)
       }
       case 'binary':
         return this.evaluateBinary(node, context)
@@ -1056,20 +1062,88 @@ class Evaluator {
     return record.locals.get(sheetIndex) ?? record.global
   }
 
+  evaluateUnary(node, context) {
+    const raw = this.evaluate(node.operand, context)
+    if (context.arrayMode !== true || !this.isMultiArray(raw)) {
+      const value = this.toScalar(raw)
+      if (isErrorValue(value)) return value
+      const number = coerceNumber(value)
+      if (isErrorValue(number)) return number
+      return node.op === '-' ? -number : number
+    }
+    const array = this.toArrayValue(raw, context)
+    return new ArrayValue(array.rows, array.columns, array.values.map(row => row.map(value => {
+      if (isErrorValue(value)) return value
+      const number = coerceNumber(value)
+      if (isErrorValue(number)) return number
+      return node.op === '-' ? -number : number
+    })))
+  }
+
+  evaluatePercent(node, context) {
+    const raw = this.evaluate(node.operand, context)
+    if (context.arrayMode !== true || !this.isMultiArray(raw)) {
+      const value = this.toScalar(raw)
+      if (isErrorValue(value)) return value
+      const number = coerceNumber(value)
+      if (isErrorValue(number)) return number
+      return number / 100
+    }
+    const array = this.toArrayValue(raw, context)
+    return new ArrayValue(array.rows, array.columns, array.values.map(row => row.map(value => {
+      if (isErrorValue(value)) return value
+      const number = coerceNumber(value)
+      return isErrorValue(number) ? number : number / 100
+    })))
+  }
+
   evaluateBinary(node, context) {
-    const left = this.scalarArgument(node.left, context)
+    const rawLeft = this.evaluate(node.left, context)
+    const rawRight = this.evaluate(node.right, context)
+    if (context.arrayMode !== true || (!this.isMultiArray(rawLeft) && !this.isMultiArray(rawRight))) {
+      return this.binaryScalar(node.op, this.toScalar(rawLeft), this.toScalar(rawRight))
+    }
+    const left = this.toArrayValue(rawLeft, context)
+    const right = this.toArrayValue(rawRight, context)
+    let rows
+    let columns
+    if (left.rows === 1 && left.columns === 1) {
+      rows = right.rows
+      columns = right.columns
+    } else if (right.rows === 1 && right.columns === 1) {
+      rows = left.rows
+      columns = left.columns
+    } else if (left.rows === right.rows && left.columns === right.columns) {
+      rows = left.rows
+      columns = left.columns
+    } else {
+      return errorValue(ERR_VALUE)
+    }
+    const values = []
+    for (let row = 0; row < rows; row++) {
+      const outputRow = []
+      for (let column = 0; column < columns; column++) {
+        const a = left.rows === 1 && left.columns === 1 ? left.values[0][0] : left.values[row][column]
+        const b = right.rows === 1 && right.columns === 1 ? right.values[0][0] : right.values[row][column]
+        outputRow.push(this.binaryScalar(node.op, a, b))
+      }
+      values.push(outputRow)
+    }
+    return new ArrayValue(rows, columns, values)
+  }
+
+  binaryScalar(op, left, right) {
     if (isErrorValue(left)) return left
-    const right = this.scalarArgument(node.right, context)
     if (isErrorValue(right)) return right
 
-    if (node.op === '&') return coerceText(left) + coerceText(right)
-    if (node.op === '=' || node.op === '<>' || node.op === '<' || node.op === '<=' || node.op === '>' || node.op === '>=') {
+    if (op === '&') return coerceText(left) + coerceText(right)
+    if (op === '=' || op === '<>' || op === '<' || op === '<=' || op === '>' || op === '>=') {
       const order = compareScalars(left, right)
-      if (node.op === '=') return order === 0
-      if (node.op === '<>') return order !== 0
-      if (node.op === '<') return order < 0
-      if (node.op === '<=') return order <= 0
-      if (node.op === '>') return order > 0
+      if (op === '=') return order === 0
+      if (op === '<>') return order !== 0
+      if (op === '<') return order < 0
+      if (op === '<=') return order <= 0
+      if (op === '>') return order > 0
       return order >= 0
     }
 
@@ -1079,7 +1153,7 @@ class Evaluator {
     if (isErrorValue(b)) return b
 
     let result
-    switch (node.op) {
+    switch (op) {
       case '+': result = a + b; break
       case '-': result = a - b; break
       case '*': result = a * b; break
@@ -1100,7 +1174,12 @@ class Evaluator {
       if (key !== undefined) this.unknownFunctionKeys.set(key, node.name)
       return errorValue(ERR_NAME)
     }
-    return handler(this, node.args, context)
+    if (String(node.name).toUpperCase() === 'SUMPRODUCT') return handler(this, node.args, context)
+    // Array-lifting operators are only legal in SUMPRODUCT's own argument
+    // expressions. Nested functions keep their normal scalar semantics; a
+    // leaked ArrayValue used to make SUM/AVERAGE silently ignore their input.
+    const innerContext = context.arrayMode === true ? { ...context, arrayMode: false } : context
+    return handler(this, node.args, innerContext)
   }
 
   /* -------------------------------------------------------------- */
@@ -1113,7 +1192,46 @@ class Evaluator {
       if (value.r1 !== value.r2 || value.c1 !== value.c2) return errorValue(ERR_VALUE)
       return this.cellValue(value.sheet, formatCellRef(value.r1, value.c1))
     }
+    if (value instanceof ArrayValue) {
+      if (value.rows === 1 && value.columns === 1) return value.values[0][0]
+      return errorValue(ERR_VALUE)
+    }
     return value
+  }
+
+  isMultiArray(value) {
+    if (value instanceof ArrayValue) return value.rows !== 1 || value.columns !== 1
+    if (value instanceof RangeValue && !value.hasFixed) {
+      const rect = this.effectiveRect(value)
+      return rect.r1 !== rect.r2 || rect.c1 !== rect.c2
+    }
+    return false
+  }
+
+  toArrayValue(value, context) {
+    if (value instanceof ArrayValue) return value
+    if (value instanceof RangeValue) {
+      if (value.hasFixed) return new ArrayValue(1, 1, [[value.fixed]])
+      const rect = this.effectiveRect(value)
+      const rows = rect.r2 - rect.r1 + 1
+      const columns = rect.c2 - rect.c1 + 1
+      const values = []
+      for (let rowOffset = 0; rowOffset < rows; rowOffset++) {
+        const outputRow = []
+        for (let columnOffset = 0; columnOffset < columns; columnOffset++) {
+          outputRow.push(this.cellValue(value.sheet, formatCellRef(rect.r1 + rowOffset, rect.c1 + columnOffset)))
+        }
+        values.push(outputRow)
+      }
+      return new ArrayValue(rows, columns, values)
+    }
+    return new ArrayValue(1, 1, [[value]])
+  }
+
+  arrayArgument(node, context) {
+    const value = this.evaluate(node, context.arrayMode === true ? context : { ...context, arrayMode: true })
+    if (isErrorValue(value)) return value
+    return this.toArrayValue(value, context)
   }
 
   scalarArgument(node, context) {
@@ -1124,6 +1242,11 @@ class Evaluator {
     const value = this.evaluate(node, context)
     if (isErrorValue(value)) return value
     if (value instanceof RangeValue) return value
+    if (value instanceof ArrayValue) {
+      return value.rows === 1 && value.columns === 1
+        ? RangeValue.ofScalar(context.sheet, value.values[0][0])
+        : errorValue(ERR_VALUE)
+    }
     return RangeValue.ofScalar(context.sheet, value)
   }
 
@@ -1300,6 +1423,13 @@ class Evaluator {
       result.unsupported.push({
         sheet: sheet.name, ref: cell.ref, formula: formulaText,
         reason: `evaluation error: ${this.evaluationErrors.get(key)}`,
+      })
+      return
+    }
+    if (computed instanceof ArrayValue) {
+      result.unsupported.push({
+        sheet: sheet.name, ref: cell.ref, formula: formulaText,
+        reason: 'array result is not supported in a scalar cell; use an aggregate such as SUMPRODUCT',
       })
       return
     }
@@ -2261,26 +2391,25 @@ function fnSumProduct(engine, args, context) {
   let rows
   let columns
   for (const node of args) {
-    const range = engine.argumentRange(node, context)
-    if (isErrorValue(range)) return range
-    const rect = engine.effectiveRect(range)
-    const rangeRows = rect.r2 - rect.r1 + 1
-    const rangeColumns = rect.c2 - rect.c1 + 1
+    const array = engine.arrayArgument(node, context)
+    if (isErrorValue(array)) return array
+    const rangeRows = array.rows
+    const rangeColumns = array.columns
     if (rows === undefined) {
       rows = rangeRows
       columns = rangeColumns
     } else if (rangeRows !== rows || rangeColumns !== columns) {
       return errorValue(ERR_VALUE)
     }
-    arrays.push({ range, rect })
+    arrays.push(array)
   }
 
   let total = 0
   for (let rowOffset = 0; rowOffset < rows; rowOffset++) {
     for (let columnOffset = 0; columnOffset < columns; columnOffset++) {
       let product = 1
-      for (const { range, rect } of arrays) {
-        const value = engine.cellAt(range, rect, rowOffset, columnOffset)
+      for (const array of arrays) {
+        const value = array.values[rowOffset][columnOffset]
         if (isErrorValue(value)) return value
         if (typeof value === 'number') product *= value
         else product = 0

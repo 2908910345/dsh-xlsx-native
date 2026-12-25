@@ -62,7 +62,7 @@ assert.deepEqual(calcResult.unsupported, [])
 
 /* 2. Deep dependency chains are unsupported, never fabricated #NUM! -------- */
 const chainRows = []
-for (let r = 1; r <= 300; r++) chainRows.push(row(r, [f(`A${r}`, r === 300 ? '1' : `A${r + 1}+1`)]))
+for (let r = 1; r <= 1100; r++) chainRows.push(row(r, [f(`A${r}`, r === 1100 ? '1' : `A${r + 1}+1`)]))
 const deep = makeWorkbook({ Chain: chainRows.join('') })
 const deepResult = evaluateWorkbook(deep)
 const fabricated = deepResult.calculated.filter(entry => entry.value && typeof entry.value === 'object' && entry.value.error)

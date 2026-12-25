@@ -43,6 +43,22 @@ import os from 'node:os'
 const EDITABLE_EXTENSIONS = new Set(['.xlsx', '.xlsm', '.xltx', '.xltm'])
 const MAX_SET_CELLS = 200_000
 const MAX_DIFF = 50
+const MAX_REFERENCE_CHANGES = 500
+const SHEET_SCOPED_OPERATIONS = new Set([
+  'set', 'style', 'styleFrom', 'formatTable', 'clear', 'merge', 'unmerge',
+  'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns',
+  'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze',
+  'autofilter', 'layout', 'dataValidation', 'conditionalFormat', 'protect',
+  'hyperlink', 'comment', 'pageSetup', 'table', 'chart', 'sparkline',
+  'autoFitColumns', 'autoFitRows',
+])
+// Structural operations that can change cell addresses, formula meaning or
+// structured references. Presentation-only structure (widths, freeze, filter,
+// page setup, charts, protection, comments) must not discard valid caches.
+const CACHE_STRUCTURAL_OPERATIONS = new Set([
+  'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'sort', 'dedupe',
+  'merge', 'unmerge', 'table', 'sheet', 'defineName', 'formatTable',
+])
 
 /**
  * Apply operations to an open workbook.
@@ -66,6 +82,8 @@ export function applyOperations(workbook, operations, options = {}) {
     executedOperations: [],
     dateConversions: [],
     structuralImpact: [],
+    referenceChanges: [],
+    referenceChangeSummary: { references: 0, parts: new Set(), byKind: {} },
   }
   operations.forEach((operation, index) => {
     if (operation === null || typeof operation !== 'object' || Array.isArray(operation)) {
@@ -81,23 +99,34 @@ export function applyOperations(workbook, operations, options = {}) {
       } else {
         executeSingleOperation(context, operation, index)
       }
+      const resolvedSheet = SHEET_SCOPED_OPERATIONS.has(name)
+        ? context.workbook.findSheet(operation.sheet)
+        : undefined
       context.executedOperations.push({
         index: index + 1,
         op: name,
-        ...(typeof operation.sheet === 'string' || typeof operation.sheet === 'number' ? { sheet: operation.sheet } : {}),
+        ...(resolvedSheet === undefined ? {} : { sheet: resolvedSheet.name }),
+        ...(resolvedSheet !== undefined && operation.sheet !== resolvedSheet.name ? { requestedSheet: operation.sheet } : {}),
         ...(typeof operation.range === 'string' ? { range: operation.range } : {}),
         ...(name === 'sheet' && typeof operation.name === 'string' ? { name: operation.name } : {}),
+        ...(name === 'sheet' && typeof operation.newName === 'string' ? { newName: operation.newName } : {}),
+        ...(name === 'sheet' && Array.isArray(operation.sheets) ? { sheets: [...operation.sheets] } : {}),
       })
     } catch (error) {
       const wrapped = withOperationContext(error, index)
       if (wrapped !== null && typeof wrapped === 'object') {
         const existing = wrapped.details !== null && typeof wrapped.details === 'object' ? wrapped.details : {}
+        const stagedOperations = [...context.executedOperations]
         wrapped.details = {
           ...existing,
           applied: false,
+          committed: false,
+          rolledBack: stagedOperations.length > 0,
+          phase: stagedOperations.length > 0 ? 'staged' : 'preflight',
           failedOperation: index + 1,
           totalOperations: operations.length,
-          executedOperations: context.executedOperations,
+          stagedOperations,
+          executedOperations: [],
         }
       }
       throw wrapped
@@ -129,6 +158,14 @@ export function applyOperations(workbook, operations, options = {}) {
   if (options.recalc !== false && (formulaChanged || contentTouched || context.structural > 0)) {
     workbook.ensureRecalculation(true)
   }
+  const cacheStructural = context.structural > 0
+    && operations.some(operation => CACHE_STRUCTURAL_OPERATIONS.has(operation.op))
+  const invalidatedFormulaCaches = options.recalc === false || !(contentTouched || cacheStructural)
+    ? 0
+    : invalidateDependentCaches(workbook, {
+        changes,
+        structural: cacheStructural ? 1 : 0,
+      })
   if (options.recalc === false) {
     if (context.formulasWritten > 0) {
       context.warnings.push('Formulas were written without setting fullCalcOnLoad; their cached values are absent until the workbook recalculates.')
@@ -153,7 +190,156 @@ export function applyOperations(workbook, operations, options = {}) {
     executedOperations: context.executedOperations,
     dateConversions: context.dateConversions,
     structuralImpact: context.structuralImpact,
+    invalidatedFormulaCaches,
+    referenceChanges: context.referenceChanges.slice(0, MAX_REFERENCE_CHANGES),
+    referenceChangesTruncated: context.referenceChanges.length > MAX_REFERENCE_CHANGES,
+    referenceChangeSummary: {
+      references: context.referenceChangeSummary.references,
+      parts: [...context.referenceChangeSummary.parts],
+      byKind: { ...context.referenceChangeSummary.byKind },
+    },
   }
+}
+
+/**
+ * Remove cached results from formulas that (transitively) depend on a changed
+ * input. A stale cached value is worse than no cache: readers of the workbook
+ * would otherwise keep seeing the pre-edit answer until Excel recalculates.
+ * Structural edits use the conservative whole-workbook fallback.
+ */
+function invalidateDependentCaches(workbook, request) {
+  if (request.structural > 0) return clearAllFormulaCaches(workbook)
+  const dirty = new Map()
+  const addDirty = (sheetName, ref) => {
+    const key = sheetName.toLowerCase()
+    let bucket = dirty.get(key)
+    if (bucket === undefined) {
+      bucket = new Map()
+      dirty.set(key, bucket)
+    }
+    bucket.set(ref, parseCellRef(ref))
+  }
+  const currentNameOfPart = partName => workbook.listSheets().find(sheet => sheet.partName === partName)?.name
+  for (const change of request.changes ?? []) {
+    if (change.before.value === change.after.value && change.before.formula === change.after.formula) continue
+    const sheetName = currentNameOfPart(change.partName)
+    if (sheetName === undefined) return clearAllFormulaCaches(workbook)
+    addDirty(sheetName, change.ref)
+  }
+  if (dirty.size === 0) return 0
+  let analysis
+  try {
+    analysis = analyzeWorkbook(workbook, {
+      include: ['dependencies'],
+      maxEntries: 5000,
+      maxCells: Number.MAX_SAFE_INTEGER,
+      maxReferences: 500,
+    })
+  } catch {
+    return clearAllFormulaCaches(workbook)
+  }
+  const dependencies = analysis.dependencies
+  if (analysis.scope?.truncated || dependencies === undefined || dependencies.formulasTruncated === true
+    || (dependencies.formulas?.length ?? 0) >= 5000) {
+    return clearAllFormulaCaches(workbook)
+  }
+  const records = []
+  let definedNames = []
+  try { definedNames = workbook.getDefinedNames() ?? [] } catch { definedNames = [] }
+  const structuredNames = new Set(definedNames
+    .filter(entry => String(entry.text ?? '').includes('['))
+    .map(entry => String(entry.name ?? '').toUpperCase()))
+  for (const entry of dependencies.formulas ?? []) {
+    if (entry.referencesTruncated === true) return clearAllFormulaCaches(workbook)
+    // The static dependency report does not expand structured table references
+    // or dynamic reference functions. If one appears, clear every cache rather
+    // than risk leaving a dependent formula stale.
+    if (String(entry.formula ?? '').includes('[')
+      || (entry.functions ?? []).some(name => name === 'INDIRECT' || name === 'OFFSET')
+      || (entry.names ?? []).some(name => structuredNames.has(String(name).toUpperCase()))) {
+      return clearAllFormulaCaches(workbook)
+    }
+    const references = []
+    for (const reference of entry.references ?? []) {
+      if (reference.missingSheet === true) continue
+      let range
+      try { range = parseRange(reference.ref) } catch { return clearAllFormulaCaches(workbook) }
+      references.push({ sheet: String(reference.sheet).toLowerCase(), range })
+    }
+    records.push({ sheet: entry.sheet, ref: entry.ref, key: `${entry.sheet}\u0000${entry.ref}`, references })
+  }
+  const intersectsDirty = references => {
+    for (const reference of references) {
+      const bucket = dirty.get(reference.sheet)
+      if (bucket === undefined) continue
+      for (const cell of bucket.values()) {
+        if (cell.row >= reference.range.r1 && cell.row <= reference.range.r2
+          && cell.col >= reference.range.c1 && cell.col <= reference.range.c2) return true
+      }
+    }
+    return false
+  }
+  const affected = new Set()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const record of records) {
+      if (affected.has(record.key) || !intersectsDirty(record.references)) continue
+      affected.add(record.key)
+      addDirty(record.sheet, record.ref)
+      changed = true
+    }
+  }
+  return clearFormulaCaches(workbook, records.filter(record => affected.has(record.key)))
+}
+
+function clearAllFormulaCaches(workbook) {
+  const entries = []
+  for (const sheet of workbook.listSheets()) {
+    if (sheet.kind !== 'worksheet' || !workbook.hasPart(sheet.partName)) continue
+    let root
+    try { root = loadSheetRoot(workbook, sheet).root } catch { continue }
+    const sheetData = xmlChild(root, 'sheetData')
+    if (sheetData === undefined) continue
+    for (const row of xmlChildren(sheetData, 'row')) {
+      for (const cell of xmlChildren(row, 'c')) {
+        if (xmlChild(cell, 'f') === undefined) continue
+        const reference = xmlAttr(cell, 'r')
+        if (reference === undefined) continue
+        entries.push({ sheet: sheet.name, ref: reference })
+      }
+    }
+  }
+  return clearFormulaCaches(workbook, entries)
+}
+
+function clearFormulaCaches(workbook, entries) {
+  if (entries.length === 0) return 0
+  const grouped = new Map()
+  for (const entry of entries) {
+    if (!grouped.has(entry.sheet)) grouped.set(entry.sheet, [])
+    grouped.get(entry.sheet).push(entry.ref)
+  }
+  let cleared = 0
+  for (const [sheetName, references] of grouped) {
+    const sheet = workbook.listSheets().find(item => item.name === sheetName && item.kind === 'worksheet')
+    if (sheet === undefined) continue
+    let root
+    try { root = loadSheetRoot(workbook, sheet).root } catch { continue }
+    const indexer = new SheetIndex(root)
+    let touched = false
+    for (const reference of references) {
+      const cell = indexer.cell(reference)
+      if (cell === undefined || xmlChild(cell, 'f') === undefined) continue
+      if (xmlChild(cell, 'v') === undefined && xmlAttr(cell, 't') === undefined) continue
+      if (setCellCachedValue(cell, null)) {
+        cleared++
+        touched = true
+      }
+    }
+    if (touched) workbook.markSheetDirty(sheet, root)
+  }
+  return cleared
 }
 
 /** Execute one edit operation against the shared transaction context. */
@@ -219,8 +405,12 @@ function withOperationContext(error, index) {
 }
 
 function sheetFor(context, operation, index) {
+  const target = operation.sheet
+  if (target === undefined || target === null || (typeof target === 'string' && target.trim() === '')) {
+    fail('INVALID_OPERATION', `${String(operation.op)} requires an explicit sheet; worksheet writes never fall back to the first visible sheet`)
+  }
   try {
-    return context.workbook.requireWorksheet(operation.sheet)
+    return context.workbook.requireWorksheet(target)
   } catch (error) {
     throw new Error(`operation ${index + 1}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
@@ -272,6 +462,7 @@ function applySet(context, operation, index) {
   const indexer = new SheetIndex(root)
   const baseStyle = operation.style === undefined ? undefined : requireStyleObject(operation.style)
   let touched = 0
+  const formulaLikeValues = []
 
   const hasBlock = operation.values !== undefined || operation.formulas !== undefined || operation.styles !== undefined
   if (hasBlock) {
@@ -295,6 +486,9 @@ function applySet(context, operation, index) {
         if (!hasValue && !hasFormula && !hasCellStyle) continue
         if (hasValue && hasFormula) fail('INVALID_OPERATION', `operation ${index + 1}: cell at row ${row + 1}, column ${column + 1} has both value and formula`)
         const reference = formatCellRef(range.r1 + row, range.c1 + column)
+        if (hasValue && operation.valueType !== 'text' && typeof value === 'string' && value.trimStart().startsWith('=')) {
+          formulaLikeValues.push(`${sheet.name}!${reference}`)
+        }
         writeCell(context, sheet, root, indexer, reference, {
           ...(hasValue ? { value } : {}),
           ...(hasValue ? { valueType: operation.valueType } : {}),
@@ -322,6 +516,9 @@ function applySet(context, operation, index) {
         fail('INVALID_OPERATION', `operation ${index + 1}: cell ${reference} has no value, formula, style or clear flag`)
       }
       if (hasFormula && (hasValue || hasClear)) fail('INVALID_OPERATION', `operation ${index + 1}: cell ${reference} cannot combine formula with value/clear`)
+      if (hasValue && (entry.valueType ?? operation.valueType) !== 'text' && typeof entry.value === 'string' && entry.value.trimStart().startsWith('=')) {
+        formulaLikeValues.push(`${sheet.name}!${reference}`)
+      }
       writeCell(context, sheet, root, indexer, reference, {
         ...(hasValue ? { value: entry.value } : {}),
         ...(hasValue && (entry.valueType !== undefined || operation.valueType !== undefined) ? { valueType: entry.valueType ?? operation.valueType } : {}),
@@ -339,6 +536,10 @@ function applySet(context, operation, index) {
   }
   if (touched === 0 && baseStyle !== undefined) {
     context.warnings.push(`operation ${index + 1} had no cells to style`)
+  }
+  if (formulaLikeValues.length > 0) {
+    const samples = formulaLikeValues.slice(0, 5).join(', ')
+    context.warnings.push(`${formulaLikeValues.length} value(s) starting with "=" were stored as text (${samples}${formulaLikeValues.length > 5 ? ', ...' : ''}); use formulas/cell.formula for formulas or valueType:"text" if literal text is intentional`)
   }
 }
 
@@ -965,8 +1166,34 @@ function applySheetOperation(context, operation, index) {
     const sheet = namedSheet()
     if (typeof operation.newName !== 'string') fail('INVALID_OPERATION', `operation ${index + 1}: sheet rename needs newName`)
     const previousName = sheet.name
-    context.warnings.push(...context.workbook.renameSheet(sheet, operation.newName))
+    const renamed = context.workbook.renameSheet(sheet, operation.newName)
+    context.warnings.push(...renamed.warnings)
+    recordReferenceChanges(context, {
+      operation: index + 1,
+      action: 'rename',
+      from: previousName,
+      to: sheet.name,
+    }, renamed)
     if (sheet.name !== previousName) context.structural++
+    return
+  }
+  if (action === 'swap') {
+    if (!Array.isArray(operation.sheets) || operation.sheets.length !== 2) {
+      fail('INVALID_OPERATION', `operation ${index + 1}: sheet swap needs sheets: ["ExistingA", "ExistingB"]`)
+    }
+    const first = context.workbook.requireWorksheet(operation.sheets[0])
+    const second = context.workbook.requireWorksheet(operation.sheets[1])
+    if (first === second) fail('INVALID_OPERATION', `operation ${index + 1}: sheet swap needs two different worksheets`)
+    const oldFirst = first.name
+    const oldSecond = second.name
+    const swapped = context.workbook.swapSheets(first, second)
+    context.warnings.push(...swapped.warnings)
+    recordReferenceChanges(context, {
+      operation: index + 1,
+      action: 'swap',
+      sheets: [oldFirst, oldSecond],
+    }, swapped)
+    context.structural++
     return
   }
   if (action === 'delete') {
@@ -988,7 +1215,28 @@ function applySheetOperation(context, operation, index) {
     context.structural++
     return
   }
-  fail('INVALID_OPERATION', `operation ${index + 1}: unknown sheet action ${JSON.stringify(action)}; expected add, rename, delete, move or duplicate`)
+  fail('INVALID_OPERATION', `operation ${index + 1}: unknown sheet action ${JSON.stringify(action)}; expected add, rename, swap, delete, move or duplicate`)
+}
+
+/** Accumulate exact reference changes without letting the report grow unbounded. */
+function recordReferenceChanges(context, meta, result) {
+  const summary = result.referenceSummary
+  if (summary === undefined || summary.references === 0) return
+  context.referenceChangeSummary.references += summary.references
+  for (const part of summary.parts) context.referenceChangeSummary.parts.add(part)
+  for (const [kind, count] of Object.entries(summary.byKind)) {
+    context.referenceChangeSummary.byKind[kind] = (context.referenceChangeSummary.byKind[kind] ?? 0) + count
+  }
+  for (const change of result.referenceChanges) {
+    if (context.referenceChanges.length >= MAX_REFERENCE_CHANGES) break
+    context.referenceChanges.push({
+      operation: meta.operation,
+      action: meta.action,
+      ...(meta.from === undefined ? {} : { from: meta.from, to: meta.to }),
+      ...(meta.sheets === undefined ? {} : { sheets: meta.sheets }),
+      ...change,
+    })
+  }
 }
 
 function applyDefineNameOperation(context, operation, index) {
@@ -1952,6 +2200,12 @@ export function planEdit(request) {
     applied: false,
     executedOperations: applied.executedOperations,
     warnings: applied.warnings,
+    ...(applied.invalidatedFormulaCaches > 0 ? { invalidatedFormulaCaches: applied.invalidatedFormulaCaches } : {}),
+    ...(applied.referenceChanges.length > 0 ? {
+      referenceChanges: applied.referenceChanges,
+      referenceChangesTruncated: applied.referenceChangesTruncated,
+      referenceChangeSummary: applied.referenceChangeSummary,
+    } : {}),
     ...(applied.dateConversions.length > 0 ? { dateValues: applied.dateConversions.slice(0, 50), dateValueCount: applied.dateConversions.length } : {}),
     ...(applied.structuralImpact.length > 0 ? {
       structuralImpact: applied.structuralImpact,
@@ -2083,7 +2337,11 @@ export function planEdit(request) {
 function normalizeRecalculateSheets(workbook, request) {
   const allNames = workbook.listSheets().filter(sheet => sheet.kind === 'worksheet').map(sheet => sheet.name)
   const explicit = request.calculate === true || request.calculateAll === true || request.recalculateSheets !== undefined
+  // calculate:true is the simple correct path: evaluate the whole workbook so
+  // cross-sheet dependants cannot retain a stale cached value. Callers that
+  // deliberately want only named sheets pass recalculateSheets explicitly.
   let all = request.calculateAll === true
+    || (request.calculate === true && request.recalculateSheets === undefined)
   const wanted = []
   if (request.recalculateSheets !== undefined) {
     if (!Array.isArray(request.recalculateSheets) || request.recalculateSheets.length === 0) {
@@ -2265,6 +2523,9 @@ export async function performEdit(request) {
     const result = planned.result
     result.dryRun = request.dryRun === true
     result.applied = false
+    result.committed = false
+    result.rolledBack = false
+    result.phase = 'preflight'
     result.previousVersion = version
     if (planned.unchanged) return result
     if (request.dryRun === true) {
@@ -2274,6 +2535,8 @@ export async function performEdit(request) {
       result.bytes = buffer.length
       result.wouldBeVersion = versionOf(planned.savedBuffer)
       result.wouldBeBytes = planned.savedBuffer.length
+      result.stagedOperations = result.executedOperations
+      result.phase = 'staged'
       const preview = buildDryRunPreview(planned.reopened, planned.applied.changes)
       if (preview !== undefined) result.preview = preview
       if (request.previewFile === true) result.previewPath = await writePreviewFile(filePath, planned.savedBuffer)
@@ -2318,13 +2581,35 @@ export async function performEdit(request) {
         validateChanges(reopenedCommitted, planned.applied.changes)
       }
     } catch (error) {
-      await writeFileAtomic(filePath, buffer)
-      if (backupRecord !== null) await removeBackup(backupRecord.path)
-      throw asXlsxError(error, 'WRITE_VERIFY_FAILED')
+      let restored = false
+      let restoreError
+      try {
+        await writeFileAtomic(filePath, buffer)
+        restored = true
+      } catch (caught) {
+        restoreError = caught instanceof Error ? caught.message : String(caught)
+      }
+      if (backupRecord !== null) await removeBackup(backupRecord.path).catch(() => {})
+      const wrapped = asXlsxError(error, 'WRITE_VERIFY_FAILED')
+      const existing = wrapped.details !== null && typeof wrapped.details === 'object' ? wrapped.details : {}
+      wrapped.details = {
+        ...existing,
+        applied: false,
+        committed: false,
+        rolledBack: restored,
+        phase: restored ? 'rolled-back' : 'write',
+        stagedOperations: [...result.executedOperations],
+        executedOperations: [],
+        ...(restoreError === undefined ? {} : { restoreError }),
+      }
+      throw wrapped
     }
     result.backup = backupRecord?.path ?? null
     result.fileStat = { bytes: planned.savedBuffer.length, mode: stat.mode & 0o777 }
     result.applied = true
+    result.committed = true
+    result.phase = 'committed'
+    result.committedOperations = result.executedOperations
     return result
   })
 }

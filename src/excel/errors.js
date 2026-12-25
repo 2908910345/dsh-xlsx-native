@@ -239,7 +239,11 @@ export function toToolError(error, locale = 'en') {
   const result = { ok: false, error: payload }
   if (classified.details !== undefined && classified.details !== null && typeof classified.details === 'object') {
     if (typeof classified.details.applied === 'boolean') result.applied = classified.details.applied
+    if (typeof classified.details.committed === 'boolean') result.committed = classified.details.committed
+    if (typeof classified.details.rolledBack === 'boolean') result.rolledBack = classified.details.rolledBack
+    if (typeof classified.details.phase === 'string') result.phase = classified.details.phase
     if (Array.isArray(classified.details.executedOperations)) result.executedOperations = classified.details.executedOperations
+    if (Array.isArray(classified.details.stagedOperations)) result.stagedOperations = classified.details.stagedOperations
   }
   return result
 }

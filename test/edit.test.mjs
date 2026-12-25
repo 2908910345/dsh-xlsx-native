@@ -61,6 +61,9 @@ for (const [name, entry] of original.entries) originalEntries.set(name, entry.da
 const changed = new Set([...saved.changedParts].map(name => name.replaceAll('/', '\\')))
 const allow = new Set([
   'xl/worksheets/sheet1.xml',
+  // Styled has a formula depending on an edited Sales cell; its stale cache is invalidated.
+  'xl/worksheets/sheet2.xml',
+  'xl/worksheets/sheet3.xml',
   'xl/workbook.xml', 'xl/styles.xml', 'xl/_rels/workbook.xml.rels', '[Content_Types].xml',
   'xl/worksheets/_rels/sheet1.xml.rels', 'xl/calcChain.xml',
 ])
@@ -72,7 +75,7 @@ for (const [name, data] of originalEntries) {
   assert.ok(now.equals(data), `part changed unexpectedly: ${name}`)
   byteIdentical++
 }
-assert.equal(byteIdentical, 19)
+assert.equal(byteIdentical, 17)
 console.log('in-memory edit tests passed', {
   changedCells: applied.changes.length,
   changedParts: saved.changedParts.length,

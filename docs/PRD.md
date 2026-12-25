@@ -155,23 +155,23 @@ Excel 的 `.xlsx` / `.xlsm` 本质上是一个 ZIP 包，内部是 OOXML XML 部
 
 | `op` | 关键字段 | 说明 |
 |---|---|---|
-| `set` | `sheet?`, `range?`, `values?`, `formulas?`, `styles?`, `cells?`, `style?` | 块写入或稀疏写入；`values`/`formulas`/`styles` 为以 `range` 左上角起始的二维数组；`cells` 为 `{ref,value?,formula?,style?,clear?}` |
-| `style` | `sheet?`, `range`, `style`, `mode?` | `merge`（默认）在现有样式上合并属性；`replace` 替换 |
-| `clear` | `sheet?`, `range`, `what?` | `content`（默认）/`style`/`all` |
-| `merge` / `unmerge` | `sheet?`, `range` | 合并/取消合并；重叠合并报错 |
-| `column` | `sheet?`, `columns`, `width?`, `hidden?`, `style?` | 列宽、隐藏、列样式 |
-| `row` | `sheet?`, `rows`, `height?`, `hidden?`, `style?` | 行高、隐藏、行样式 |
-| `freeze` | `sheet?`, `cell` | `B2` 冻结首行首列；`null` 取消 |
-| `autofilter` | `sheet?`, `range` | 设置/取消自动筛选 |
-| `layout` | `sheet?`, `defaultRowHeight?`, `defaultColWidth?`, `showGridLines?`, `tabColor?` | 工作表级布局 |
+| `set` | `sheet`, `range?`, `values?`, `formulas?`, `styles?`, `cells?`, `style?` | 块写入或稀疏写入；`values`/`formulas`/`styles` 为以 `range` 左上角起始的二维数组；`cells` 为 `{ref,value?,formula?,style?,clear?}` |
+| `style` | `sheet`, `range`, `style`, `mode?` | `merge`（默认）在现有样式上合并属性；`replace` 替换 |
+| `clear` | `sheet`, `range`, `what?` | `content`（默认）/`style`/`all` |
+| `merge` / `unmerge` | `sheet`, `range` | 合并/取消合并；重叠合并报错 |
+| `column` | `sheet`, `columns`, `width?`, `hidden?`, `style?` | 列宽、隐藏、列样式 |
+| `row` | `sheet`, `rows`, `height?`, `hidden?`, `style?` | 行高、隐藏、行样式 |
+| `freeze` | `sheet`, `cell` | `B2` 冻结首行首列；`null` 取消 |
+| `autofilter` | `sheet`, `range` | 设置/取消自动筛选 |
+| `layout` | `sheet`, `defaultRowHeight?`, `defaultColWidth?`, `showGridLines?`, `tabColor?` | 工作表级布局 |
 | `sheet` | `action`, `name?`, `newName?`, `index?`, `copyOf?` | `add` / `rename` / `delete` / `move` / `duplicate` |
 | `defineName` | `name`, `refersTo`, `localSheet?` | 新增或更新定义名称 |
-| `insertRows` / `deleteRows` | `sheet?`, `rows` | 插入/删除行；公式、合并、筛选、验证、超链接、定义名称、表格、图表系列同步平移/收缩 |
-| `insertColumns` / `deleteColumns` | `sheet?`, `columns` | 插入/删除列；列宽/隐藏列、表格列与定义名称一并调整 |
-| `append` | `sheet?`, `values`, `formulas?`, `styles?`, `style?`, `table?` | 在真实末行后追加；`table` 扩展表格范围，自动继承上方样式并扩展筛选 |
-| `sort` | `sheet?`, `range`, `keys`, `hasHeader?` | 多键排序；公式随行平移 |
-| `dedupe` | `sheet?`, `range`, `keys?`, `hasHeader?`, `keep?` | 按列去重并删除重复行 |
-| `replace` | `sheet?`, `range?`, `find`, `replace`, `target?`, `matchCase?`, `regex?`, `wholeCell?` | 值/公式查找替换 |
+| `insertRows` / `deleteRows` | `sheet`, `rows` | 插入/删除行；公式、合并、筛选、验证、超链接、定义名称、表格、图表系列同步平移/收缩 |
+| `insertColumns` / `deleteColumns` | `sheet`, `columns` | 插入/删除列；列宽/隐藏列、表格列与定义名称一并调整 |
+| `append` | `sheet`, `values`, `formulas?`, `styles?`, `style?`, `table?` | 在真实末行后追加；`table` 扩展表格范围，自动继承上方样式并扩展筛选 |
+| `sort` | `sheet`, `range`, `keys`, `hasHeader?` | 多键排序；公式随行平移 |
+| `dedupe` | `sheet`, `range`, `keys?`, `hasHeader?`, `keep?` | 按列去重并删除重复行 |
+| `replace` | `sheet`, `range?`, `find`, `replace`, `target?`, `matchCase?`, `regex?`, `wholeCell?` | 值/公式查找替换 |
 
 样式对象（写入）支持紧凑字段：
 

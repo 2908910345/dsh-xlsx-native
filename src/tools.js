@@ -365,7 +365,11 @@ function startJob(tool, args, exec, config, body) {
       job.error = structured.error
       job.errorExtras = {
         ...(structured.applied === undefined ? {} : { applied: structured.applied }),
+        ...(structured.committed === undefined ? {} : { committed: structured.committed }),
+        ...(structured.rolledBack === undefined ? {} : { rolledBack: structured.rolledBack }),
+        ...(structured.phase === undefined ? {} : { phase: structured.phase }),
         ...(structured.executedOperations === undefined ? {} : { executedOperations: structured.executedOperations }),
+        ...(structured.stagedOperations === undefined ? {} : { stagedOperations: structured.stagedOperations }),
       }
       job.finishedAt = Date.now()
     })
@@ -571,6 +575,9 @@ async function executeEdit(ctx, exec, args, config) {
       error.details = {
         ...existing,
         ...(existing.applied === undefined ? { applied: false } : {}),
+        ...(existing.committed === undefined ? { committed: false } : {}),
+        ...(existing.rolledBack === undefined ? { rolledBack: false } : {}),
+        ...(existing.phase === undefined ? { phase: 'preflight' } : {}),
         ...(existing.executedOperations === undefined ? { executedOperations: [] } : {}),
       }
     }
@@ -579,6 +586,13 @@ async function executeEdit(ctx, exec, args, config) {
 }
 
 async function executeEditCore(ctx, exec, args, config) {
+  if (Object.hasOwn(args, 'sheet')) {
+    fail(
+      'INVALID_ARGUMENT',
+      'xlsx_edit does not accept a top-level sheet; put sheet on every worksheet-scoped operation instead',
+      'Example: {"operations":[{"op":"set","sheet":"Input","range":"A1","values":[[1]]}]}',
+    )
+  }
   const cwd = await workingDirectory(ctx, exec)
   const filePath = resolveFilePath(args.path, cwd)
   assertEditable(filePath)
@@ -662,6 +676,9 @@ async function executeEditCore(ctx, exec, args, config) {
   })
   const result = planned.result
   result.dryRun = args.dryRun === true
+  result.committed = false
+  result.rolledBack = false
+  result.phase = 'preflight'
   result.convertedFrom = filePath
   result.sourceFormat = extension.slice(1)
   result.warnings = [...conversion.warnings, ...(result.warnings ?? [])]
@@ -669,6 +686,8 @@ async function executeEditCore(ctx, exec, args, config) {
   if (args.dryRun === true) {
     result.wouldBeVersion = versionOf(planned.savedBuffer)
     result.wouldBeBytes = planned.savedBuffer.length
+    result.stagedOperations = result.executedOperations
+    result.phase = 'staged'
     result.savedAs = target
     result.hint = sharedText(localeNow(config), 'hint.savedAs')
     return result
@@ -695,6 +714,10 @@ async function executeEditCore(ctx, exec, args, config) {
   result.replaced = wrote.replaced
   result.originalVersion = sourceVersion
   result.applied = true
+  result.committed = true
+  result.rolledBack = false
+  result.phase = 'committed'
+  result.committedOperations = result.executedOperations
   result.hint = sharedText(localeNow(config), 'hint.savedAs')
   try {
     const auditPath = await recordAudit(config, cwd, editAuditRecord({
@@ -828,9 +851,9 @@ function buildOperationSchema() {
     required: ['op'],
     properties: {
       op: { type: 'string', enum: ['set', 'style', 'styleFrom', 'formatTable', 'clear', 'merge', 'unmerge', 'column', 'row', 'insertRows', 'deleteRows', 'insertColumns', 'deleteColumns', 'append', 'fillDown', 'fillRight', 'sort', 'dedupe', 'replace', 'freeze', 'autofilter', 'layout', 'sheet', 'defineName', 'dataValidation', 'conditionalFormat', 'protect', 'hyperlink', 'comment', 'pageSetup', 'table', 'chart', 'sparkline', 'autoFitColumns', 'autoFitRows'], description: 'Operation kind.' },
-      sheet: { type: 'string', description: 'Target worksheet name or zero-based index. Omit for the first visible worksheet. For the sheet operation, use name instead.' },
+      sheet: { type: 'string', description: 'Required on every worksheet-scoped write operation: exact worksheet name. It never falls back to the first visible sheet. The sheet operation is workbook-level and uses name instead.' },
       range: { type: 'string', description: 'A1 range for set/style/clear/merge/unmerge/autofilter. autofilter: omit range (or pass remove:true) to remove the filter.' },
-      values: { type: 'array', items: { type: 'array' }, description: 'set: 2D values starting at range top-left; null/undefined cells are skipped. ISO date strings such as "2024-01-01" are automatically stored as Excel date serials with a date format; pass valueType:"text" to keep them as text.' },
+      values: { type: 'array', items: { type: 'array' }, description: 'set: 2D values starting at range top-left; null/undefined cells are skipped (unlike cells[].value:null, which clears content). Strings beginning with "=" are stored as TEXT with a warning; put formulas in formulas/cell.formula or pass valueType:"text" explicitly. ISO date strings such as "2024-01-01" become Excel dates; use valueType:"text" to keep them literal.' },
       valueType: { type: 'string', enum: ['auto', 'text', 'date', 'number', 'boolean'], description: 'set: how values/cells[].value are interpreted. auto (default) detects ISO date strings; date forces ISO string or serial to an Excel date; text keeps ISO-looking strings as text.' },
       heights: { type: 'object', additionalProperties: true, description: 'row: compact map of row selection to height, e.g. {"2": 24, "3:5": 18}; a value of "auto" clears a custom height.' },
       widths: { type: 'object', additionalProperties: true, description: 'column: compact map of column selection to width, e.g. {"A": 14, "B:C": 18}. Applies widths in one operation.' },
@@ -901,8 +924,9 @@ function buildOperationSchema() {
       defaultColWidth: { type: 'number', description: 'layout: default column width.' },
       showGridLines: { type: 'boolean', description: 'layout: show or hide grid lines.' },
       tabColor: { type: 'string', description: 'layout: tab color (#RRGGBB or theme:N); use "none" to clear.' },
-      action: { type: 'string', enum: ['add', 'create', 'update', 'resize', 'rename', 'delete', 'move', 'duplicate', 'replace', 'remove'], description: 'sheet: add/rename/delete/move/duplicate; table: create(default)/update/resize/rename/delete; chart: add(default)/update/delete; conditionalFormat: add(default)/replace/remove.' },
+      action: { type: 'string', enum: ['add', 'create', 'update', 'resize', 'rename', 'swap', 'delete', 'move', 'duplicate', 'replace', 'remove'], description: 'sheet: add/rename/swap/delete/move/duplicate (swap uses sheets:[A,B] and rewrites references once); table: create(default)/update/resize/rename/delete; chart: add(default)/update/delete; conditionalFormat: add(default)/replace/remove.' },
       name: { type: 'string', description: 'sheet: existing worksheet name or new name; table: new table name; chart series: series name; assertion/scenario: optional label.' },
+      sheets: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 2, description: 'sheet action swap: exactly two existing worksheet names whose names should be exchanged atomically.' },
       newName: { type: 'string', description: 'sheet rename/duplicate: new name.' },
       index: { type: 'integer', description: 'sheet add/move/duplicate: zero-based target position.' },
       localSheet: { description: 'defineName: optional worksheet name (or index) for a sheet-local name.', oneOf: [{ type: 'string' }, { type: 'integer' }] },
@@ -1414,9 +1438,9 @@ function editTool(ctx, config, descriptions, titles) {
         dryRun: { type: 'boolean', description: 'Compute changes and validation without writing (default false). A dry run reports the current version/bytes and the hypothetical wouldBeVersion/wouldBeBytes.' },
         backup: { type: 'boolean', description: 'Create a backup before writing (default true).' },
         expectVersion: { type: 'string', description: 'Version token returned by xlsx_inspect/xlsx_read; a mismatch refuses the edit.' },
-        recalc: { type: 'boolean', description: 'When formulas are written, mark the workbook fullCalcOnLoad (default true).' },
-        calculate: { type: 'boolean', description: 'Evaluate formulas on the edited sheets with the built-in engine and persist the results as cached workbook values. calculation.sheets reports per-sheet checked/cached/skipped/failed totals.' },
-        calculateAll: { type: 'boolean', description: 'Evaluate every worksheet in the workbook and persist all computed results as cached values, regardless of which sheets were edited. reports calculation.sheets per sheet.' },
+        recalc: { type: 'boolean', description: 'When content changes, invalidate affected downstream caches and mark the workbook fullCalcOnLoad (default true). Pass false only when stale caches are acceptable.' },
+        calculate: { type: 'boolean', description: 'Evaluate the whole workbook with the built-in engine and persist computed results as cached values, so cross-sheet dependants cannot stay stale. calculation.sheets reports per-sheet totals; pair with recalculateSheets to request only named sheets.' },
+        calculateAll: { type: 'boolean', description: 'Evaluate every worksheet in the workbook and persist all computed results as cached values, regardless of which sheets were edited. Reports calculation.sheets per sheet.' },
         recalculateSheets: { type: 'array', items: { type: 'string' }, description: 'Evaluate and cache the named worksheets, or ["all"] for the whole workbook when combined with calculate/calculateAll.' },
         formulaLint: { type: 'boolean', description: 'Return formulaLint: static compatibility check of written formulas against the built-in engine (unsupported functions, parse errors).' },
         sampleCheck: { description: 'Return sampleCheck: trial-evaluate written formulas after the edit (true = 20 samples, or an integer 1-1000) and list error/unsupported results.', oneOf: [{ type: 'boolean' }, { type: 'integer' }] },
@@ -2432,6 +2456,48 @@ function exportTool(ctx, config, descriptions, titles) {
   }
 }
 
+function cachedFormulaValue(cell) {
+  return cell?.error === true ? { error: String(cell.value) } : (cell?.value ?? null)
+}
+
+/**
+ * Turn a LibreOffice-recalculated copy into authoritative formula evidence for
+ * the delivery gate. The source workbook is never modified.
+ */
+function buildOfficeFormulaEvidence(original, recalculated) {
+  const errors = []
+  const stale = []
+  let checked = 0
+  for (const sheet of recalculated.listSheets()) {
+    if (sheet.kind !== 'worksheet') continue
+    const afterXml = recalculated.sheetText(sheet)
+    const afterRange = usedRange(afterXml)
+    const afterScan = scanSheetCells(afterXml, afterRange, recalculated.getSharedStrings())
+    const beforeSheet = original.listSheets().find(item => item.kind === 'worksheet' && item.name.toLowerCase() === sheet.name.toLowerCase())
+    let beforeScan
+    if (beforeSheet !== undefined) {
+      const beforeXml = original.sheetText(beforeSheet)
+      beforeScan = scanSheetCells(beforeXml, usedRange(beforeXml), original.getSharedStrings())
+    }
+    for (const cell of afterScan.cells.values()) {
+      if (typeof cell.formula !== 'string' || cell.formula === '') continue
+      checked++
+      const computed = cachedFormulaValue(cell)
+      const formula = `=${cell.formula}`
+      if (computed !== null && typeof computed === 'object' && typeof computed.error === 'string') {
+        errors.push({ sheet: sheet.name, ref: cell.ref, formula, value: computed })
+      }
+      const previous = beforeScan?.cells.get(cell.ref)
+      if (previous === undefined || previous.formula !== cell.formula) continue
+      const cached = cachedFormulaValue(previous)
+      if (cached !== null && !sameCalcValue(cached, computed)) {
+        stale.push({ sheet: sheet.name, ref: cell.ref, formula, cached, computed })
+      }
+    }
+  }
+  return { engine: 'office', checked, errors, stale, truncated: false }
+}
+
 function analyzeTool(ctx, config, descriptions, titles) {
   return {
     name: 'xlsx_analyze',
@@ -2443,6 +2509,7 @@ function analyzeTool(ctx, config, descriptions, titles) {
       properties: {
         path: { type: 'string', description: 'Workbook path.' },
         mode: { type: 'string', enum: ['audit', 'delivery'], description: 'audit (default) returns the existing structural audit; delivery runs a whole-workbook readiness gate (formula errors and consistency, data profile, layout, hard-coded values) and reports pass/warn/block/not-checked.' },
+        engine: { type: 'string', enum: ['auto', 'builtin', 'office'], description: 'delivery formula engine (default auto): auto uses the Host Office recalculation when available and falls back to builtin with the engine reported; office requires Office; builtin never invokes Office.' },
         sheet: { type: 'string', description: 'Optional worksheet name or zero-based index; default every worksheet.' },
         range: { type: 'string', description: 'Optional A1 range scoped to one worksheet (requires sheet).' },
         include: {
@@ -2458,7 +2525,8 @@ function analyzeTool(ctx, config, descriptions, titles) {
         ignoreConstantCells: { type: 'array', items: { type: 'string' }, description: 'hardcoded: cell whitelist such as ["Calc!B5"] or ["B5"] (omit sheet to match every sheet) whose formula constants are ignored.' },
         maxReferences: { type: 'integer', description: 'Maximum cell/range references returned per formula (default 50, max 500).' },
         maxFindings: { type: 'integer', description: 'delivery mode: maximum findings returned (default 200, max 2000).' },
-        visual: { type: 'boolean', description: 'delivery mode: render a sheet with the Host Office engine and attach the render status. When the renderer is unavailable the check is reported as not-checked, never as passed.' },
+        visual: { type: 'boolean', description: 'delivery mode: render with the Host Office engine and attach render status. Without visualViews it renders args.sheet/args.range (or the renderer\'s default view). When the renderer is unavailable the check is reported as not-checked, never as passed.' },
+        visualViews: { type: 'array', maxItems: 8, description: 'delivery mode with visual:true: explicit views to render, e.g. [{"sheet":"Input","range":"A1:H20"},{"sheet":"Summary"}]. Up to 8 views; use xlsx_visual page/pages for print-page previews.', items: { type: 'object', additionalProperties: false, properties: { sheet: { type: 'string', description: 'Worksheet name.' }, range: { type: 'string', description: 'Optional A1 range on that worksheet.' } } } },
         dpi: { type: 'integer', description: 'delivery mode with visual:true: render DPI (48-300, default 120).' },
       },
     },
@@ -2467,54 +2535,133 @@ function analyzeTool(ctx, config, descriptions, titles) {
     execute: run(config, async (args, exec) => {
       const loaded = await loadWorkbook(ctx, exec, args, config)
       if (args.mode === 'delivery') {
+        const requestedEngine = args.engine ?? 'auto'
+        let formulaEvidence
+        let formulaEngineInfo = { requested: requestedEngine, used: 'builtin', authoritative: false }
+        if (requestedEngine !== 'builtin') {
+          try {
+            const recalculated = await recalculateWithOffice({
+              ctx,
+              exec,
+              filePath: loaded.filePath,
+              bytes: loaded.workbookBuffer,
+              version: loaded.version,
+              extension: loaded.converted ? '.xlsx' : loaded.extension,
+              signal: exec.signal,
+            })
+            const after = openWorkbook(recalculated.buffer, { filePath: loaded.filePath })
+            formulaEvidence = buildOfficeFormulaEvidence(loaded.workbook, after)
+            formulaEngineInfo = {
+              requested: requestedEngine,
+              used: 'office',
+              authoritative: true,
+              checked: formulaEvidence.checked,
+            }
+          } catch (error) {
+            if (requestedEngine === 'office') throw error
+            formulaEngineInfo = {
+              requested: requestedEngine,
+              used: 'builtin',
+              authoritative: false,
+              fallbackReason: error instanceof Error ? error.message : String(error),
+            }
+          }
+        }
         const delivery = qualityWorkbook(loaded.workbook, {
           maxCells: args.maxCells,
           maxEntries: args.maxEntries,
           maxFindings: args.maxFindings,
+          formulaEvidence,
         })
+        delivery.formulaEngine = formulaEngineInfo
         let visual
         if (args.visual === true) {
-          try {
-            const cwd = await workingDirectory(ctx, exec)
-            visual = await visualCheck({
-              ctx,
-              exec,
-              cwd,
-              filePath: loaded.filePath,
-              bytes: loaded.buffer,
-              version: loaded.version,
-              extension: loaded.extension.slice(1),
-              sheet: args.sheet,
-              dpi: args.dpi ?? 120,
-              action: 'render',
-              layout: true,
-              signal: exec.signal,
-            })
-            const visualStatus = visual.layout?.issueTotal > 0 ? 'warn' : 'pass'
-            delivery.checks.visual = {
-              status: visualStatus,
-              rendered: true,
-              sheet: visual.view?.sheet,
-              image: visual.images?.current,
-              missingFonts: visual.missingFonts,
-              layoutIssueCount: visual.layout?.issueTotal ?? 0,
+          const requestedViews = Array.isArray(args.visualViews) && args.visualViews.length > 0
+            ? args.visualViews
+            : [{ sheet: args.sheet, range: args.range }]
+          const views = requestedViews.slice(0, 8)
+          const renderedViews = []
+          const rawResults = []
+          const failures = []
+          const cwd = await workingDirectory(ctx, exec)
+          for (const view of views) {
+            if (view === null || typeof view !== 'object' || Array.isArray(view)) {
+              const reason = 'visualViews entries must be objects like {"sheet":"Input","range":"A1:H20"}'
+              failures.push({ reason })
+              delivery.notChecked.push(`Office visual check was not completed: ${reason}`)
+              continue
             }
-            if (visualStatus === 'warn') {
+            const sheet = view.sheet ?? args.sheet
+            const range = view.range ?? (views.length === 1 ? args.range : undefined)
+            try {
+              const rendered = await visualCheck({
+                ctx,
+                exec,
+                cwd,
+                filePath: loaded.filePath,
+                bytes: loaded.buffer,
+                version: loaded.version,
+                extension: loaded.extension.slice(1),
+                sheet,
+                range,
+                dpi: args.dpi ?? 120,
+                action: 'render',
+                layout: true,
+                signal: exec.signal,
+              })
+              rawResults.push(rendered)
+              renderedViews.push({
+                status: rendered.layout?.issueTotal > 0 ? 'warn' : 'pass',
+                sheet: rendered.view?.sheet,
+                range: rendered.view?.range,
+                image: rendered.images?.current,
+                missingFonts: rendered.missingFonts,
+                layoutIssueCount: rendered.layout?.issueTotal ?? 0,
+              })
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : String(error)
+              failures.push({ sheet, ...(range === undefined ? {} : { range }), reason })
+              delivery.notChecked.push(`Office visual check was not completed for ${sheet ?? 'the default view'}${range === undefined ? '' : `!${range}`}: ${reason}`)
+            }
+          }
+          if (requestedViews.length > views.length) {
+            delivery.notChecked.push(`Only the first ${views.length} visual views were rendered; ${requestedViews.length - views.length} requested view(s) were not checked`)
+          }
+          delivery.summary.notChecked = delivery.notChecked.length
+          if (renderedViews.length > 0) {
+            const visualStatus = renderedViews.some(view => view.status === 'warn') ? 'warn' : 'pass'
+            delivery.checks.visual = {
+              status: failures.length > 0 ? 'warn' : visualStatus,
+              rendered: true,
+              renderedViews: renderedViews.length,
+              views: renderedViews,
+              ...(failures.length > 0 ? { failures } : {}),
+              sheet: renderedViews[0].sheet,
+              range: renderedViews[0].range,
+              image: renderedViews[0].image,
+              missingFonts: renderedViews[0].missingFonts,
+              layoutIssueCount: renderedViews[0].layoutIssueCount,
+            }
+            if (visualStatus === 'warn' || failures.length > 0) {
               delivery.summary.warn++
               delivery.summary.totalFindings++
             }
-          } catch (error) {
-            visual = { skipped: true, reason: error instanceof Error ? error.message : String(error) }
-            delivery.checks.visual = { status: 'not-checked', rendered: false, reason: visual.reason }
-            delivery.notChecked.push(`Office visual check was not completed: ${visual.reason}`)
-            delivery.summary.notChecked = delivery.notChecked.length
+            visual = rawResults.length === 1 && failures.length === 0
+              ? rawResults[0]
+              : { views: rawResults, failures }
+          } else {
+            const reason = failures[0]?.reason ?? 'no visual view was rendered'
+            visual = { skipped: true, reason, failures }
+            delivery.checks.visual = { status: 'not-checked', rendered: false, reason, failures }
           }
         } else {
           delivery.checks.visual = { status: 'not-checked', rendered: false, reason: 'visual:true was not requested' }
           delivery.notChecked.push('Office visual check was not run; call xlsx_visual or xlsx_analyze mode:"delivery", visual:true')
           delivery.summary.notChecked = delivery.notChecked.length
         }
-        delivery.status = delivery.summary.block > 0 ? 'block' : (delivery.summary.warn > 0 || delivery.notChecked.length > 0 ? 'warn' : 'pass')
+        delivery.status = delivery.summary.block > 0
+          ? 'block'
+          : ((delivery.summary.gatingWarn ?? 0) > 0 || delivery.notChecked.length > 0 ? 'warn' : 'pass')
         delivery.readyToDeliver = delivery.status === 'pass'
         return {
           ok: true,

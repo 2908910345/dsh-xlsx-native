@@ -206,24 +206,36 @@ export function qualityWorkbook(workbook, options = {}) {
     maxCells,
     maxIssues: Math.min(maxEntries, 100),
   })
-  const evaluation = evaluateWorkbook(workbook, { maxCells })
+  const officeEvidence = options.formulaEvidence?.engine === 'office' ? options.formulaEvidence : undefined
+  const formulaEngine = officeEvidence === undefined ? 'builtin' : 'office'
+  const formulaAuthoritative = formulaEngine === 'office'
+  const evaluation = officeEvidence === undefined
+    ? evaluateWorkbook(workbook, { maxCells })
+    : { checked: officeEvidence.checked, calculated: [], mismatch: [], unsupported: [], truncated: officeEvidence.truncated === true }
   const findings = []
 
   /* Formula error values and stale caches. */
   let errorCount = 0
   let errorTruncated = false
-  for (const entry of evaluation.calculated) {
+  for (const entry of (officeEvidence?.errors ?? evaluation.calculated)) {
     if (entry.value === null || typeof entry.value !== 'object' || typeof entry.value.error !== 'string') continue
     errorCount++
     if (findings.length >= maxFindings) { errorTruncated = true; continue }
     const error = entry.value.error
-    const blocking = STRUCTURAL_ERRORS.has(error)
+    // Only an authoritative engine may turn a formula error into a hard block.
+    // The built-in evaluator can mis-handle valid array/spill constructs, so
+    // its errors stay visible and keep the gate from passing, but are reported
+    // as unconfirmed warnings unless Office recalculated the workbook.
+    const blocking = formulaAuthoritative && STRUCTURAL_ERRORS.has(error)
     findings.push(finding(
       'FORMULA_ERROR',
       blocking ? 'block' : 'warn',
-      `${entry.sheet}!${entry.ref} evaluates to ${error}: ${entry.formula}`,
+      `${entry.sheet}!${entry.ref} evaluates to ${error} (${formulaEngine} engine): ${entry.formula}`,
       {
         sheet: entry.sheet, ref: entry.ref, formula: entry.formula, value: entry.value,
+        engine: formulaEngine, authoritative: formulaAuthoritative,
+        gate: blocking || !formulaAuthoritative,
+        ...(formulaAuthoritative ? {} : { confidence: 'unconfirmed' }),
         hint: blocking
           ? 'Fix the failing references, arguments or divisor before delivery; wrap expected lookup misses explicitly if they are intentional.'
           : 'Confirm this missing-value result is expected, or handle it with IFNA/IFERROR and an explanatory label.',
@@ -233,34 +245,37 @@ export function qualityWorkbook(workbook, options = {}) {
   /* Parse/circular errors and formulas the native engine cannot evaluate. */
   let unsupportedCount = 0
   let parseOrCircularCount = 0
-  for (const entry of evaluation.unsupported) {
-    unsupportedCount++
-    const reason = String(entry.reason ?? '')
-    if (/parse error|circular reference/iu.test(reason)) {
-      parseOrCircularCount++
-      if (findings.length < maxFindings) {
-        findings.push(finding(
-          'FORMULA_INVALID',
-          'block',
-          `${entry.sheet}!${entry.ref} has a ${reason}: ${entry.formula}`,
-          {
-            sheet: entry.sheet, ref: entry.ref, formula: entry.formula, reason,
-            hint: 'Correct the formula syntax or circular chain, then rerun the check.',
-          },
-        ))
-      } else errorTruncated = true
+  if (!formulaAuthoritative) {
+    for (const entry of evaluation.unsupported) {
+      unsupportedCount++
+      const reason = String(entry.reason ?? '')
+      if (/parse error|circular reference/iu.test(reason)) {
+        parseOrCircularCount++
+        if (findings.length < maxFindings) {
+          findings.push(finding(
+            'FORMULA_INVALID',
+            'block',
+            `${entry.sheet}!${entry.ref} has a ${reason}: ${entry.formula}`,
+            {
+              sheet: entry.sheet, ref: entry.ref, formula: entry.formula, reason,
+              hint: 'Correct the formula syntax or circular chain, then rerun the check.',
+            },
+          ))
+        } else errorTruncated = true
+      }
     }
   }
   let staleCount = 0
-  for (const entry of evaluation.mismatch) {
+  for (const entry of (officeEvidence?.stale ?? evaluation.mismatch)) {
     staleCount++
     if (findings.length >= maxFindings) continue
     findings.push(finding(
       'STALE_FORMULA_CACHE',
       'warn',
-      `${entry.sheet}!${entry.ref} stores ${JSON.stringify(entry.cached)} but the built-in engine computes ${JSON.stringify(entry.computed)}`,
+      `${entry.sheet}!${entry.ref} stores ${JSON.stringify(entry.cached)} but the ${formulaEngine} engine computes ${JSON.stringify(entry.computed)}`,
       {
         sheet: entry.sheet, ref: entry.ref, formula: entry.formula, cached: entry.cached, computed: entry.computed,
+        engine: formulaEngine, authoritative: formulaAuthoritative,
         hint: 'Open in Excel/WPS with fullCalcOnLoad or call xlsx_calc persist:true if the workbook should carry fresh cached results.',
       },
     ))
@@ -279,6 +294,7 @@ export function qualityWorkbook(workbook, options = {}) {
         issue.message,
         {
           sheet: sheet.name,
+          ...(severity === 'block' ? { gate: true } : { gate: false, advisory: true }),
           ...(issue.column === undefined ? {} : { column: issue.column }),
           ...(issue.header === undefined || issue.header === '' ? {} : { header: issue.header }),
           ...(issue.hint === undefined ? {} : { hint: issue.hint }),
@@ -291,7 +307,7 @@ export function qualityWorkbook(workbook, options = {}) {
   const consistency = formulaConsistencyFindings(
     workbook, profile, maxRows, Math.max(0, maxFindings - findings.length),
   )
-  for (const entry of consistency.findings) findings.push(entry)
+  for (const entry of consistency.findings) findings.push({ ...entry, gate: false, advisory: true })
 
   /* Static layout and hard-coded overrides. */
   const layout = analysis.layout
@@ -301,6 +317,8 @@ export function qualityWorkbook(workbook, options = {}) {
       'warn',
       `${layout.issueTotal} estimated layout issue(s) were found: ${Object.entries(layout.issueCounts ?? {}).map(([type, count]) => `${type}=${count}`).join(', ') || 'see layout details'}`,
       {
+        gate: false,
+        advisory: true,
         hint: 'Use xlsx_analyze include:["layout"] for exact cells, then autoFitRows/autoFitColumns or xlsx_visual for a rendered check.',
         issueCounts: layout.issueCounts ?? {},
       },
@@ -313,8 +331,24 @@ export function qualityWorkbook(workbook, options = {}) {
       'warn',
       `${hardcoded.overridesCount} constant override(s) and ${hardcoded.formulaConstantsCount} formula(s) with embedded numeric constants need review`,
       {
+        gate: false,
+        advisory: true,
         hint: 'If a number is a policy input or documented assumption, move it to a labeled input cell or named range; otherwise replace it with a formula reference.',
         sampleOverrides: (hardcoded.overrides ?? []).slice(0, 5),
+      },
+    ))
+  }
+  const estimatedPages = layout?.totalPages
+  if (estimatedPages !== undefined && estimatedPages > 50) {
+    findings.push(finding(
+      'PRINT_PAGINATION',
+      'warn',
+      `The estimated print plan spans ${estimatedPages} pages; review page setup before delivery`,
+      {
+        gate: false,
+        advisory: true,
+        estimatedPages,
+        hint: 'Inspect xlsx_analyze include:["printPlan"]. For a tighter report, set an explicit printArea and pageSetup fitToWidth (usually fitToHeight:0), then re-check the estimated page count.',
       },
     ))
   }
@@ -325,11 +359,17 @@ export function qualityWorkbook(workbook, options = {}) {
     warn: findings.filter(item => item.severity === 'warn').length,
     info: findings.filter(item => item.severity === 'info').length,
   }
+  const advisoryCount = findings.filter(item => item.gate === false).length
+  const gatingWarnCount = findings.filter(item => item.severity === 'warn' && item.gate !== false).length
   const notChecked = []
   if (unsupportedCount > 0) {
     notChecked.push(`built-in formula coverage: ${unsupportedCount} formula(s) use unsupported functions or features; run xlsx_calc engine:"office" when the Host Office engine is available`)
   }
-  if (evaluation.truncated) notChecked.push('formula evaluation hit the maxCells cap; some formulas were not evaluated')
+  if (!formulaAuthoritative && errorCount > 0) {
+    notChecked.push(`built-in engine reported formula errors for ${errorCount} cell(s); the result is unconfirmed and must be checked with engine:"office" before treating it as authoritative`)
+  }
+  if (!formulaAuthoritative && evaluation.truncated) notChecked.push('formula evaluation hit the maxCells cap; some formulas were not evaluated')
+  if (officeEvidence?.truncated === true) notChecked.push('Office formula evaluation hit the configured cell cap; some formulas were not checked')
   if (analysis.scope?.truncated) notChecked.push('static audit hit the maxCells cap; some cells were not analysed')
   if (profile.sheets.some(sheet => sheet.truncated)) notChecked.push('data profile hit maxRows/maxColumns; extend the limits or profile a smaller range for full coverage')
   if (layout !== undefined && layout.sheets.some(sheet => sheet.truncated)) notChecked.push('layout heuristic hit maxCells; some sheets were only partially checked')
@@ -337,55 +377,77 @@ export function qualityWorkbook(workbook, options = {}) {
   const checks = {
     formulaErrors: {
       ...checkFor(findings.filter(item => item.code === 'FORMULA_ERROR')),
-      evaluated: evaluation.checked,
+      engine: formulaEngine,
+      authoritative: formulaAuthoritative,
+      evaluated: officeEvidence === undefined ? evaluation.checked : officeEvidence.checked,
       errorCount,
-      truncated: errorTruncated || evaluation.truncated,
+      truncated: errorTruncated || (formulaAuthoritative ? officeEvidence?.truncated === true : evaluation.truncated),
     },
     formulaValidity: {
       ...checkFor(findings.filter(item => item.code === 'FORMULA_INVALID')),
       parseOrCircularCount,
+      engine: formulaEngine,
     },
     formulaCoverage: {
-      status: unsupportedCount === 0 && !evaluation.truncated ? 'pass' : 'not-checked',
-      checked: evaluation.checked,
-      calculated: evaluation.calculated.length,
+      status: (formulaAuthoritative
+        ? (officeEvidence?.truncated === true ? 'not-checked' : 'pass')
+        : (unsupportedCount === 0 && !evaluation.truncated ? 'pass' : 'not-checked')),
+      engine: formulaEngine,
+      authoritative: formulaAuthoritative,
+      checked: officeEvidence === undefined ? evaluation.checked : officeEvidence.checked,
+      calculated: officeEvidence === undefined ? evaluation.calculated.length : officeEvidence.checked,
       unsupported: unsupportedCount,
-      unsupportedFunctions: analysis.dependencies?.unsupportedFunctions ?? [],
+      unsupportedFunctions: formulaAuthoritative ? [] : (analysis.dependencies?.unsupportedFunctions ?? []),
     },
     formulaConsistency: {
       status: consistency.outlierCount === 0 ? 'pass' : 'warn',
       count: consistency.outlierCount,
+      gating: false,
     },
     staleCachedValues: {
       status: staleCount === 0 ? 'pass' : 'warn',
       count: staleCount,
+      engine: formulaEngine,
+      gating: staleCount > 0,
     },
     dataQuality: {
       status: dataIssueCount === 0 ? 'pass' : (profile.sheets.some(sheet => (sheet.issues ?? []).some(issue => issue.code === 'ERROR_VALUES')) ? 'block' : 'warn'),
       count: dataIssueCount,
+      gating: profile.sheets.some(sheet => (sheet.issues ?? []).some(issue => issue.code === 'ERROR_VALUES')),
     },
     layout: {
       status: layout === undefined ? 'not-checked' : (layout.issueTotal > 0 ? 'warn' : 'pass'),
       estimated: true,
+      gating: false,
       issueCounts: layout?.issueCounts ?? {},
       issueTotal: layout?.issueTotal ?? 0,
     },
     hardcodedValues: {
       status: (hardcoded?.overridesCount ?? 0) > 0 || (hardcoded?.formulaConstantsCount ?? 0) > 0 ? 'warn' : 'pass',
+      gating: false,
       overrides: hardcoded?.overridesCount ?? 0,
       formulaConstants: hardcoded?.formulaConstantsCount ?? 0,
     },
+    printPlan: {
+      status: estimatedPages === undefined ? 'not-checked' : (estimatedPages > 50 ? 'warn' : 'pass'),
+      gating: false,
+      estimated: true,
+      pages: estimatedPages,
+    },
   }
-  const status = counts.block > 0 ? 'block' : (counts.warn > 0 || notChecked.length > 0 ? 'warn' : 'pass')
+  const status = counts.block > 0 ? 'block' : (gatingWarnCount > 0 || notChecked.length > 0 ? 'warn' : 'pass')
   return {
     status,
     readyToDeliver: status === 'pass',
     summary: {
       ...counts,
       totalFindings: counts.block + counts.warn + counts.info,
+      advisory: advisoryCount,
+      gatingWarn: gatingWarnCount,
       notChecked: notChecked.length,
-      formulasChecked: evaluation.checked,
+      formulasChecked: officeEvidence === undefined ? evaluation.checked : officeEvidence.checked,
       formulasUnsupported: unsupportedCount,
+      formulaEngine,
       sheetsProfiled: profile.sheets.length,
     },
     checks,
@@ -398,7 +460,8 @@ export function qualityWorkbook(workbook, options = {}) {
       summary: analysis.summary,
     },
     notes: [
-      'The delivery gate is read-only. "pass" means no blocking or warning findings in the checks run; it is not proof of business correctness.',
+      'The delivery gate is read-only. "pass" means no blocking findings, no gating warnings and no mandatory checks left uncovered; advisory findings stay visible without vetoing delivery. It is not proof of business correctness.',
+      'Formula errors are authoritative when engine is office; builtin results cover only the native evaluator subset.',
       'Layout findings are deterministic estimates. Render with xlsx_visual and inspect the image for typography, overlap, charts and print appearance.',
     ],
   }

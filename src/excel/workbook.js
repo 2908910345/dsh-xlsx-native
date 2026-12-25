@@ -12,7 +12,7 @@ import { posix } from 'node:path'
 import { readZip, writeZip } from './zip.js'
 import { Styles } from './styles.js'
 import { XlsxError, fail } from './errors.js'
-import { rewriteSheetReferences } from './refs.js'
+import { rewriteSheetMappings } from './refs.js'
 import {
   attr, child, children, cloneNode, el, ensureChild, getText, localName,
   parseXml, removeAttr, removeChild, serializeXml, setAttr, text,
@@ -575,8 +575,9 @@ export class Workbook {
     if (/[\\/?*[\]:]/u.test(text)) fail('INVALID_SHEET_NAME', 'worksheet names cannot contain \\ / ? * [ ] :')
     if (text.startsWith("'") || text.endsWith("'")) fail('INVALID_SHEET_NAME', "worksheet names cannot start or end with an apostrophe")
     const folded = text.toLowerCase()
+    const excluded = except === undefined ? new Set() : new Set(Array.isArray(except) ? except : [except])
     for (const sheet of this.sheets) {
-      if (sheet === except) continue
+      if (excluded.has(sheet)) continue
       if (sheet.name.toLowerCase() === folded) fail('INVALID_SHEET_NAME', `a worksheet named "${text}" already exists (names are case-insensitive)`)
     }
     return text
@@ -688,22 +689,73 @@ export class Workbook {
   }
 
   renameSheet(sheet, newName) {
-    const name = this.validateSheetName(newName, sheet)
-    const oldName = sheet.name
-    if (name === oldName) return []
-    setAttr(sheet.element, 'name', name)
-    sheet.name = name
+    return this.renameSheetMappings([{ sheet, newName }], { action: 'rename' })
+  }
+
+  /** Atomically exchange two worksheet names and rewrite every reference once. */
+  swapSheets(first, second) {
+    if (first === second) {
+      return { warnings: [], referenceChanges: [], referenceSummary: { references: 0, parts: [], byKind: {} } }
+    }
+    return this.renameSheetMappings([
+      { sheet: first, newName: second.name },
+      { sheet: second, newName: first.name },
+    ], { action: 'swap' })
+  }
+
+  /**
+   * Rename several sheets in one transaction. Names are validated together so
+   * a swap is legal, then every reference is rewritten with one simultaneous
+   * mapping instead of a sequence of intermediate renames.
+   * @param {{sheet: any, newName: string}[]} entries
+   * @param {{action?: string}} [options]
+   */
+  renameSheetMappings(entries, options = {}) {
+    const changes = entries.map(entry => ({
+      sheet: entry.sheet,
+      oldName: entry.sheet.name,
+      newName: String(entry.newName ?? ''),
+    }))
+    const changedSheets = changes.map(change => change.sheet)
+    const seenSheets = new Set()
+    for (const change of changes) {
+      if (seenSheets.has(change.sheet)) fail('INVALID_OPERATION', `worksheet "${change.sheet.name}" was listed more than once in one rename transaction`)
+      seenSheets.add(change.sheet)
+    }
+    const claimed = new Map()
+    for (const change of changes) {
+      const validated = this.validateSheetName(change.newName, changedSheets)
+      const folded = validated.toLowerCase()
+      if (claimed.has(folded) && claimed.get(folded) !== change.sheet) {
+        fail('INVALID_SHEET_NAME', `worksheet names must stay unique after this transaction: two sheets would be named "${validated}"`)
+      }
+      claimed.set(folded, change.sheet)
+      change.newName = validated
+    }
+    const effective = changes.filter(change => change.sheet.name !== change.newName)
+    const empty = { warnings: [], referenceChanges: [], referenceSummary: { references: 0, parts: [], byKind: {} } }
+    if (effective.length === 0) return empty
+    for (const change of effective) {
+      setAttr(change.sheet.element, 'name', change.newName)
+      change.sheet.name = change.newName
+    }
     this.markXmlDirty(this.workbookPath, this.workbookDoc)
-    const stats = this.rewriteSheetNameReferences(oldName, name)
+    const stats = this.rewriteSheetNameReferences(effective.map(change => ({ oldName: change.oldName, newName: change.newName })))
     const warnings = []
     if (stats.references > 0) {
-      warnings.push(`rewrote ${stats.references} reference(s) to "${oldName}" in ${stats.parts.length} part(s) after the rename`)
+      if (effective.length === 1) {
+        warnings.push(`rewrote ${stats.references} reference(s) to "${effective[0].oldName}" in ${stats.parts.length} part(s) after the rename`)
+      } else if (options.action === 'swap') {
+        warnings.push(`rewrote ${stats.references} reference(s) while swapping "${effective[0].oldName}" and "${effective[1].oldName}" in ${stats.parts.length} part(s)`)
+      } else {
+        warnings.push(`rewrote ${stats.references} reference(s) while renaming ${effective.length} sheets in ${stats.parts.length} part(s)`)
+      }
       const chartParts = stats.parts.filter(part => part.startsWith('xl/charts/'))
       if (chartParts.length > 0) {
-        warnings.push(`chart series were repointed at "${name}"; refresh them in Excel/WPS if the charts were not already up to date`)
+        warnings.push(`chart series were repointed at the new sheet name(s); refresh them in Excel/WPS if the charts were not already up to date`)
       }
     }
-    return warnings
+    return { warnings, referenceChanges: stats.changes, referenceSummary: stats }
   }
 
   /**
@@ -712,56 +764,98 @@ export class Workbook {
    * hyperlinks, defined names, chart series, pivot-cache sources and table
    * formulas. Rewriting a package part makes save() re-serialize it; every
    * part the rename does not touch keeps its original bytes.
-   * @param {string} oldName
-   * @param {string} newName
-   * @returns {{references: number, parts: string[]}}
+   * @param {{oldName: string, newName: string}[]} mappings
+   * @returns {{references: number, parts: string[], changes: any[], byKind: Record<string, number>}}
    */
-  rewriteSheetNameReferences(oldName, newName) {
+  rewriteSheetNameReferences(mappings) {
     let references = 0
-    const parts = []
+    const parts = new Set()
+    const changes = []
+    const byKind = {}
     const visit = (partName, doc) => {
       let count = 0
-      const rewriteElement = (element) => {
+      const sheetName = this.sheets.find(sheet => sheet.partName === partName)?.name
+      const inCharts = partName.startsWith('xl/charts/')
+      const inTables = partName.startsWith('xl/tables/')
+      const record = (kind, before, after, extra = {}) => {
+        count++
+        references++
+        byKind[kind] = (byKind[kind] ?? 0) + 1
+        changes.push({
+          partName,
+          kind,
+          ...(sheetName === undefined ? {} : { sheet: sheetName }),
+          ...extra,
+          before,
+          after,
+        })
+      }
+      const rewriteElement = (element, location) => {
         const tag = localName(element.name)
         if (tag === 'f' || tag === 'formula' || tag === 'calculatedColumnFormula'
           || tag === 'totalsRowFormula' || tag === 'definedName') {
           const current = getText(element)
-          const next = rewriteSheetReferences(current, oldName, newName)
+          const next = rewriteSheetMappings(current, mappings)
           if (next !== current) {
             element.children = [text(next)]
             element.selfClosing = false
-            count++
+            const kind = tag === 'definedName'
+              ? 'definedName'
+              : tag === 'f'
+                ? (inCharts ? 'chartFormula' : 'cellFormula')
+                : (inTables ? 'tableFormula' : 'formula')
+            const extra = {}
+            if (tag === 'definedName') {
+              extra.name = attr(element, 'name') ?? ''
+              const local = attr(element, 'localSheetId')
+              if (local !== undefined) {
+                const owner = this.sheets[Number(local)]
+                if (owner !== undefined) extra.localSheet = owner.name
+              }
+            } else if (location.cellRef !== undefined) {
+              extra.ref = location.cellRef
+            }
+            record(kind, current, next, extra)
           }
           return
         }
         for (const attributeName of ['formula1', 'formula2', 'location']) {
           const value = attr(element, attributeName)
           if (value === undefined) continue
-          const next = rewriteSheetReferences(value, oldName, newName)
+          const next = rewriteSheetMappings(value, mappings)
           if (next !== value) {
             setAttr(element, attributeName, next)
-            count++
+            const extra = { element: tag, attribute: attributeName }
+            const ownerRef = attr(element, 'ref') ?? attr(element, 'sqref') ?? location.cellRef
+            if (ownerRef !== undefined) extra.ref = ownerRef
+            record(tag === 'hyperlink' ? 'hyperlink' : (inCharts ? 'chartFormula' : 'formulaAttribute'), value, next, extra)
           }
         }
-        if (tag === 'worksheetSource' && attr(element, 'sheet') !== undefined
-          && attr(element, 'sheet').toLowerCase() === oldName.toLowerCase()) {
-          setAttr(element, 'sheet', newName)
-          count++
+        if (tag === 'worksheetSource' && attr(element, 'sheet') !== undefined) {
+          const current = attr(element, 'sheet')
+          const hit = mappings.find(mapping => String(current).toLowerCase() === mapping.oldName.toLowerCase())
+          if (hit !== undefined) {
+            setAttr(element, 'sheet', hit.newName)
+            const tableName = attr(element, 'name')
+            record('worksheetSource', current, hit.newName, tableName === undefined ? {} : { name: tableName })
+          }
         }
       }
-      const walk = node => {
+      const walk = (node, location) => {
         if (node === undefined || !Array.isArray(node.children)) return
         for (const item of node.children) {
           if (item.type !== 'element') continue
-          rewriteElement(item)
-          walk(item)
+          const childLocation = localName(item.name) === 'c' && attr(item, 'r') !== undefined
+            ? { ...location, cellRef: attr(item, 'r') }
+            : location
+          rewriteElement(item, childLocation)
+          walk(item, childLocation)
         }
       }
-      walk(doc)
+      walk(doc, {})
       if (count > 0) {
         this.markXmlDirty(partName, doc)
-        references += count
-        parts.push(partName)
+        parts.add(partName)
       }
     }
     // Reuse the cached worksheet documents so an earlier cell edit in the same
@@ -788,7 +882,7 @@ export class Workbook {
       visit(partName, doc)
     }
     visit(this.workbookPath, this.workbookDoc)
-    return { references, parts: [...new Set(parts)] }
+    return { references, parts: [...parts], changes, byKind }
   }
 
   /** Keep sheet-local defined names pointing at the right sheet after a shift. */

@@ -14,6 +14,12 @@
 
 ## 版本更新
 
+### v1.4.1（2026-12-25）
+
+- **定向写入**：所有工作表级 `xlsx_edit` 操作必须显式传 `sheet`；缺省及顶层默认表会被拒绝，不再静默落到首张可见表。改名/交换结果返回具体的 `referenceChanges`（含三维引用）；失败事务用 `stagedOperations` 与 `committedOperations` 区分暂存和已提交。
+- **计算可靠性**：内容变化会跨表清理受影响的下游公式缓存，`calculate:true` 覆盖整本工作簿。内置引擎支持 `SUMPRODUCT` 中的区域比较与数组运算；深依赖链触发调用栈保护时不再伪造 `#VALUE!`。
+- **交付门禁**：`engine:"auto"` 在 Host Office 可用时以 Office 重算为权威，advisory 发现不再单独阻断就绪；新增显式 `visualViews` 与打印分页建议。
+
 ### v1.3.1（2026-12-23）
 
 - **换行与行高**：新增 `autoFitRows` 操作，为换行后被裁切的文本补足行高（可用 `rows` 限定范围，`maxHeight` 默认 409 磅，合并区域按整段行高计算），不改列宽。`autoFitColumns` 现在只加宽数值 `###` 或真正被截断的列，不再为换行裁切或可正常溢出的文本加宽，`overflow` 仅作信息提示。

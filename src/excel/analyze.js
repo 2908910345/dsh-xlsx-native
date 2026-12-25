@@ -231,8 +231,14 @@ export function analyzeWorkbook(workbook, options = {}) {
     }
     const references = []
     walkAst(ast, node => {
-      if (node.type !== 'ref') return
-      references.push(resolveRef(node, sheet))
+      if (node.type === 'ref') {
+        references.push(resolveRef(node, sheet))
+      } else if (node.type === 'name' && node.name !== undefined) {
+        // Named ranges may point at other named ranges. Expand recursively so
+        // dependents and cache invalidation see the real precedent cells.
+        const nested = parseNamedReferences(node.name, sheet, new Set(visited))
+        for (const reference of nested.references) references.push(reference)
+      }
     })
     return { references, missing: false, error: undefined }
   }

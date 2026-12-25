@@ -14,6 +14,12 @@
 
 ## Version history
 
+### v1.4.1 (2026-12-25)
+
+- **Targeted writes**: every worksheet-scoped `xlsx_edit` operation now requires an explicit `sheet`; omissions and top-level defaults are rejected instead of silently using the first visible sheet. Rename/swap results include exact `referenceChanges`, including 3-D references, and failed transactions report rolled-back `stagedOperations` separately from `committedOperations`.
+- **Calculation reliability**: content changes invalidate affected downstream formula caches across sheets; `calculate:true` covers the whole workbook. The built-in evaluator supports range comparisons/array arithmetic inside `SUMPRODUCT`, and deep dependency chains no longer fabricate `#VALUE!` results when the call-stack guard fires.
+- **Delivery gate**: Host Office recalculation is authoritative in `engine:"auto"` delivery checks, advisory findings no longer veto readiness, and explicit `visualViews` plus print-pagination advisories improve coverage.
+
 ### v1.3.1 (2026-12-23)
 
 - **Wrapping and row heights**: added the `autoFitRows` operation to give wrapped, clipped text the row height it needs (optionally limited by `rows`; `maxHeight` defaults to 409 pt; merged ranges are sized across the whole span) without changing column widths. `autoFitColumns` now widens only numeric `###` or truly truncated columns and no longer widens for wrap clipping or harmless overflow; `overflow` stays informational.

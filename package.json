@@ -1,6 +1,6 @@
 {
   "name": "dsh-xlsx-native",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Native OOXML read/edit tools for Excel workbooks in DeepSeek Harness: inspect values, formulas and styles, edit in place without rebuilding the file, with backups, audit trail, visual verification, structured errors and legacy .xls support. Routes Excel work to these tools by default, overriding the bundled Python skill.",
   "type": "module",
   "main": "index.js",

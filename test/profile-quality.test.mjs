@@ -77,7 +77,7 @@ function buildDataWorkbook() {
 {
   const wb = buildDataWorkbook()
   const quality = qualityWorkbook(wb)
-  assert.equal(quality.status, 'block')
+  assert.equal(quality.status, 'warn', 'builtin-only formula errors stay visible but are not authoritative block findings')
   assert.equal(quality.readyToDeliver, false)
   assert.ok(quality.findings.some(item => item.code === 'FORMULA_ERROR' && item.ref === 'G2'))
   assert.ok(quality.findings.some(item => item.code === 'FORMULA_INCONSISTENCY' && item.ref === 'F4'))
@@ -114,7 +114,7 @@ function buildDataWorkbook() {
   const delivery = await tool('xlsx_analyze').execute({ path: dataPath, mode: 'delivery' }, exec)
   assert.equal(delivery.ok, true)
   assert.equal(delivery.mode, 'delivery')
-  assert.equal(delivery.delivery.status, 'block')
+  assert.equal(delivery.delivery.status, 'warn')
   assert.ok(delivery.delivery.checks.visual.status === 'not-checked')
   assert.ok(delivery.delivery.notChecked.some(item => /visual/i.test(item)))
 }
